@@ -2,6 +2,8 @@
 
 **Search anything you saw on your screen.** Offline. No AI model. No NPU. No account. No cloud.
 
+**[Download for Windows · v0.1.0](https://github.com/ahmed-dev25/bloodrewind/releases/latest)** — one 1.80 MB exe, Windows 10/11 x64, no installer.
+
 BloodRewind is a tiny Windows 10/11 tray app written in [Blood](https://blood-lang.org) 0.0.23.
 Every few seconds it captures the screen, reads the text with the OCR engine built into Windows
 (`Windows.Media.Ocr`) and stores it in a local SQLite FTS5 database. Press
