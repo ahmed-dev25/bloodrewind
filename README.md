@@ -1,5 +1,7 @@
 # BloodRewind
 
+[![BloodPkg](https://bloodpkg.org/badge/ahmed-dev25/bloodrewind.svg)](https://bloodpkg.org/pkg/ahmed-dev25/bloodrewind/)
+
 **Search anything you saw on your screen.** Offline. No AI model. No NPU. No account. No cloud.
 
 **[Download for Windows · v0.1.0](https://github.com/ahmed-dev25/bloodrewind/releases/latest)** — one 1.80 MB exe, Windows 10/11 x64, no installer.
