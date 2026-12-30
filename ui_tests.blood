@@ -1,0 +1,102 @@
+namespace bloodrewind
+
+// UI state machine and headless rendering/key tests.
+
+fn test_hits() -> Vec<Hit> {
+    let hits: Vec<Hit> = Vec.new<Hit>()
+    hits.push(Hit { id: 10i64, ts: 1000i64, app: "chrome.exe".clone(), title: "first".clone(), shot: "shots/a.jpg".clone(), chars: 10i64, snippet: "alpha".clone(), when: "2026-12-29 10:00".clone() })
+    hits.push(Hit { id: 11i64, ts: 2000i64, app: "code.exe".clone(), title: "second".clone(), shot: "shots/b.jpg".clone(), chars: 10i64, snippet: "beta".clone(), when: "2026-12-29 10:01".clone() })
+    hits.push(Hit { id: 12i64, ts: 3000i64, app: "slack.exe".clone(), title: "third".clone(), shot: "shots/c.jpg".clone(), chars: 10i64, snippet: "gamma".clone(), when: "2026-12-29 10:02".clone() })
+    hits
+}
+
+test "ui state: move selection clamps and open selected picks the row" {
+    let s = new_ui_state(Settings {}, false)
+    s.hits = test_hits()
+    let c = ui.Cmds.new<UiMsg>()
+    let _ = on_ui_msg(mut s, UiMsg.MoveSel { delta: 1i64 }, c)
+    assert s.selected == 1i64
+    let _ = on_ui_msg(mut s, UiMsg.MoveSel { delta: -5i64 }, ui.Cmds.new<UiMsg>())
+    assert s.selected == 0i64
+    let _ = on_ui_msg(mut s, UiMsg.MoveSel { delta: 99i64 }, ui.Cmds.new<UiMsg>())
+    assert s.selected == 2i64
+    let _ = on_ui_msg(mut s, UiMsg.OpenSelected, ui.Cmds.new<UiMsg>())
+    assert s.pending_open_id == 12i64
+    let _ = on_ui_msg(mut s, UiMsg.OpenRow { id: 11i64 }, ui.Cmds.new<UiMsg>())
+    assert s.pending_open_id == 11i64
+    let _ = on_ui_msg(mut s, UiMsg.Hide, ui.Cmds.new<UiMsg>())
+    assert s.pending_hide
+    let _ = on_ui_msg(mut s, UiMsg.TogglePause, ui.Cmds.new<UiMsg>())
+    assert s.pending_toggle_pause
+    let _ = on_ui_msg(mut s, UiMsg.OpenFolder, ui.Cmds.new<UiMsg>())
+    assert s.pending_open_folder
+    let _ = on_ui_msg(mut s, UiMsg.Quit, ui.Cmds.new<UiMsg>())
+    assert s.pending_quit
+}
+
+test "ui state: typed query updates the field text and requests a search" {
+    let s = new_ui_state(Settings {}, false)
+    let change = ui.FieldChange { operation: ui.FieldOperation.Type, selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }, text: "velvet" }
+    let c = ui.Cmds.new<UiMsg>()
+    let _ = on_ui_msg(mut s, UiMsg.Query { change: change }, c)
+    assert s.query == "velvet"
+    assert s.field.value == "velvet"
+    assert s.pending_search
+}
+
+test "ui: headless palette draws, shortcuts work with and without field focus" {
+    let w = ui.Scene.open_in<UiMsg>(1u64, 256u64, WIN_W, WIN_H)
+    let sh = ui.Window.headless(.Dark)
+    let s = new_ui_state(Settings {}, false)
+    s.visible = true
+    s.hits = test_hits()
+    s.frames = 3i64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_palette)
+
+    // Unfocused: Up/Down move selection, Enter opens, Escape hides.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Down }, draw_palette, on_ui_msg)
+    assert s.selected == 1i64
+    w.input_with(mut s, .Key { key: ui.KeyIn.Down }, draw_palette, on_ui_msg)
+    assert s.selected == 2i64
+    w.input_with(mut s, .Key { key: ui.KeyIn.Up }, draw_palette, on_ui_msg)
+    assert s.selected == 1i64
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw_palette, on_ui_msg)
+    assert s.pending_open_id == 11i64
+    s.pending_open_id = 0i64
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw_palette, on_ui_msg)
+    assert s.pending_hide
+
+    // Focused search field: typing still reaches the field and shortcuts still work.
+    s.pending_hide = false
+    w.input_with(mut s, .Focus(ui.key("root").child("search")), draw_palette, on_ui_msg)
+    w.input_with(mut s, .Commit { text: "hello", composed: false }, draw_palette, on_ui_msg)
+    assert s.field.value == "hello"
+    assert s.query == "hello"
+    assert s.pending_search
+    s.pending_search = false
+    w.input_with(mut s, .Key { key: ui.KeyIn.Down }, draw_palette, on_ui_msg)
+    assert s.selected == 2i64
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw_palette, on_ui_msg)
+    assert s.pending_open_id == 12i64
+    s.pending_open_id = 0i64
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw_palette, on_ui_msg)
+    assert s.pending_hide
+}
+
+test "ui: empty states draw without panic" {
+    let w = ui.Scene.open_in<UiMsg>(1u64, 256u64, WIN_W, WIN_H)
+    let sh = ui.Window.headless(.Dark)
+    let s = new_ui_state(Settings {}, false)
+    s.visible = true
+    // zero frames onboarding
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_palette)
+    // query with no matches
+    s.query = "zzz".clone()
+    s.frames = 12i64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_palette)
+    // recent frames, empty query
+    s.query = "".clone()
+    s.hits = test_hits()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_palette)
+    assert true
+}

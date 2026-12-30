@@ -1,0 +1,240 @@
+namespace bloodrewind
+
+// Capture -> filter -> OCR -> JPEG/thumbnail -> SQLite. The worker runs in its own Blood task.
+
+// Saves the frame + thumbnail, inserts the DB row. Returns the new frame id or -1.
+pub fn store_frame(db: Db, dir: str, settings: Settings, pixels: [u8], w: i32, h: i32, text: str, exe: str, title: str, ts: i64, seq: u64) -> i64 needs { bloodrewind.Br, bloodrewind.Sql } {
+    let day = local_time(ts, 1i32)
+    let _ = Br.br_make_dirs(zb("${dir}\\shots"))
+    let _ = Br.br_make_dirs(zb("${dir}\\shots\\${day}"))
+    let rel = shot_rel(day, ts, seq)
+    let abs = shot_abs(dir, rel)
+    let jrc = Br.br_save_jpeg(pixels, w, h, w * 4i32, zb(abs), settings.jpeg_quality.to_i32())
+    if jrc != 0i32 { return -1i64 }
+    let tbuf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+    let thn = Br.br_thumb_jpeg(pixels, w, h, w * 4i32, settings.thumb_width.to_i32(), settings.thumb_quality.to_i32(), mut tbuf, 65536i32)
+    let id = if thn > 0i32 {
+        insert_frame(db, ts, exe, title, rel, tbuf[0u64..thn.to_u64()], text)
+    } else {
+        insert_frame(db, ts, exe, title, rel, [], text)
+    }
+    if id <= 0i64 {
+        let _ = Br.br_delete_file(zb(abs))
+        return -1i64
+    }
+    id
+}
+
+pub fn capture_and_ingest(db: Db, dir: str, settings: Settings, seq: u64) -> i64 needs { bloodrewind.Br, bloodrewind.Sql } {
+    let w = Br.br_screen_width()
+    let h = Br.br_screen_height()
+    if w <= 0i32 || h <= 0i32 { return -1i64 }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    let cur: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let rc = Br.br_capture_bgra(cur, need.to_i32())
+    if rc != 0i32 { return -1i64 }
+    let ink = Br.br_frame_ink_permille(cur, need.to_i32())
+    if ink < 5i32 { return -2i64 }
+    let (exe, title) = foreground()
+    if exe.len() == 0u64 || is_excluded(exe, title) { return -3i64 }
+    let text = ocr_bgra(cur, w, h, settings.upscale.to_i32())
+    if text.trim().len() == 0u64 { return -4i64 }
+    let ts = Br.br_now_unix()
+    let id = store_frame(db, dir, settings, cur, w, h, text, exe, title, ts, seq)
+    if id <= 0i64 { return -6i64 }
+    id
+}
+
+fn sleep_interval(ms: u64) needs { bloodrewind.Br } {
+    let slept = 0u64
+    while slept < ms {
+        if Br.br_flag_get(FLAG_STOP) != 0i64 { break }
+        if Br.br_flag_get(FLAG_PAUSED) != 0i64 || Br.br_flag_get(FLAG_OVERLAY_VISIBLE) != 0i64 { break }
+        let left = ms - slept
+        let chunk = if left > 100u64 { 100u64 } else { left }
+        Br.br_sleep_ms(chunk.to_i32())
+        slept += chunk
+    }
+}
+
+// Long-running background worker (runs in a forked Blood task).
+// When fixture is non-empty (raw BGRA, fw*fh*4 bytes) it is used instead of live GDI capture;
+// this drives the exact same filter -> OCR -> store pipeline in headless smoke tests.
+pub fn capture_loop(dir: str, settings: Settings, fixture: Vec<u8>, fw: i32, fh: i32) -> u64 needs { bloodrewind.Br, bloodrewind.Sql } {
+    let dbp = db_path_in(dir)
+    let wdb = match Db.open(dbp, true) {
+        .Some(d) => d
+        .None => return 0u64
+    }
+    if !init_schema(wdb) { Db.close(wdb); return 0u64 }
+    let _ = Br.br_make_dirs(zb(dir))
+    let _ = Br.br_make_dirs(zb("${dir}\\shots"))
+
+    // Retention prune at startup.
+    let now0 = Br.br_now_unix()
+    let cutoff = now0 - settings.retention_days.to_i64() * 86400i64
+    let (old_shots, _) = prune(wdb, cutoff)
+    let pi = 0u64
+    while pi < old_shots.len() {
+        let _ = Br.br_delete_file(zb(shot_abs(dir, old_shots[pi])))
+        pi += 1u64
+    }
+
+    let use_fixture = fixture.len() > 0u64
+    let w = if use_fixture { fw } else { Br.br_screen_width() }
+    let h = if use_fixture { fh } else { Br.br_screen_height() }
+    if w <= 0i32 || h <= 0i32 { Db.close(wdb); return 0u64 }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if use_fixture && fixture.len() != need { Db.close(wdb); return 0u64 }
+    let cur: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let prev: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let has_prev = false
+    let seq: u64 = 0u64
+    let ingested: u64 = 0u64
+
+    while Br.br_flag_get(FLAG_STOP) == 0i64 {
+        if Br.br_flag_get(FLAG_PAUSED) != 0i64 || Br.br_flag_get(FLAG_OVERLAY_VISIBLE) != 0i64 {
+            Br.br_sleep_ms(100)
+            continue
+        }
+        let t0 = std.perf.now_ns()
+        let rc = if use_fixture {
+            Br.br_copy(cur, fixture, need.to_i32())
+            0i32
+        } else {
+            Br.br_capture_bgra(cur, need.to_i32())
+        }
+        let t1 = std.perf.now_ns()
+        if rc != 0i32 {
+            Br.br_stat_add(STAT_ERRORS, 1)
+            Br.br_sleep_ms(500)
+            continue
+        }
+        let ink = Br.br_frame_ink_permille(cur, need.to_i32())
+        if ink < 5i32 {
+            // blank / black frame (display off, lock screen, protected content): never OCR or store
+            Br.br_sleep_ms(200)
+            continue
+        }
+        let diff = if has_prev { Br.br_frame_diff_permille(prev, cur, need.to_i32()) } else { 1000i32 }
+        if has_prev && diff < 2i32 {
+            // essentially static screen (or only a blinking cursor): skip OCR
+            Br.br_stat_add(STAT_SKIPPED, 1)
+            sleep_interval(settings.interval_ms)
+            continue
+        }
+
+        let (exe, title) = if use_fixture {
+            ("fixture.exe".clone(), "bloodrewind synthetic fixture".clone())
+        } else {
+            foreground()
+        }
+        let skip = if use_fixture { false } else { exe.len() == 0u64 || is_excluded(exe, title) }
+        if skip {
+            Br.br_stat_add(STAT_SKIPPED, 1)
+        } else {
+            let t2 = std.perf.now_ns()
+            let text = ocr_bgra(cur, w, h, settings.upscale.to_i32())
+            let t3 = std.perf.now_ns()
+            if text.trim().len() == 0u64 {
+                Br.br_stat_add(STAT_SKIPPED, 1)
+            } else {
+                let ts = Br.br_now_unix()
+                seq += 1u64
+                let id = store_frame(wdb, dir, settings, cur, w, h, text, exe, title, ts, seq)
+                if id > 0i64 {
+                    ingested += 1u64
+                    Br.br_stat_add(STAT_INGESTED, 1)
+                    Br.br_stat_set(STAT_LAST_CAPTURE_MS, ((t1 - t0) / 1000000u64).to_i64())
+                    Br.br_stat_set(STAT_LAST_OCR_MS, ((t3 - t2) / 1000000u64).to_i64())
+                } else {
+                    Br.br_stat_add(STAT_ERRORS, 1)
+                }
+            }
+        }
+        // Remember this frame. Small changes (cursor blink) are ignored until they accumulate
+        // past the threshold or the content changes again.
+        Br.br_copy(prev, cur, need.to_i32())
+        has_prev = true
+        sleep_interval(settings.interval_ms)
+    }
+    let _ = Db.exec(wdb, "PRAGMA wal_checkpoint(TRUNCATE)")
+    Db.close(wdb)
+    ingested
+}
+
+pub fn cmd_capture_once(dbp: str, dir: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bloodrewind.Br, bloodrewind.Sql } {
+    let _ = Br.br_make_dirs(zb(dir))
+    let settings = load_settings(settings_path_in(dir))
+    let db = match Db.open(dbp, true) {
+        .Some(d) => d
+        .None => { out_line("capture-once: cannot open ${dbp}"); return 1u8 }
+    }
+    if !init_schema(db) { Db.close(db); out_line("capture-once: schema init failed"); return 1u8 }
+
+    // Headless/CI path: BLOODREWIND_FIXTURE_BGRA + size feed raw screen pixels instead of GDI capture.
+    let fixture = std.sys.Env.var("BLOODREWIND_FIXTURE_BGRA")
+    if fixture is .Some(path) {
+        let fw = match std.sys.Env.var("BLOODREWIND_FIXTURE_W") { .Some(v) => parse_u64(v) ?? 0u64, .None => 0u64 }
+        let fh = match std.sys.Env.var("BLOODREWIND_FIXTURE_H") { .Some(v) => parse_u64(v) ?? 0u64, .None => 0u64 }
+        if fw == 0u64 || fh == 0u64 {
+            Db.close(db)
+            out_line("capture-once: fixture env needs BLOODREWIND_FIXTURE_W and BLOODREWIND_FIXTURE_H")
+            return 1u8
+        }
+        let pixels = match (try std.sys.Fs.read(path)) {
+            .Ok(b) => b
+            .Err(_) => { Db.close(db); out_line("capture-once: cannot read fixture ${path}"); return 1u8 }
+        }
+        if pixels.len() != fw * fh * 4u64 {
+            Db.close(db)
+            out_line("capture-once: fixture size ${pixels.len()} != ${fw}x${fh}x4")
+            return 1u8
+        }
+        let t0 = std.perf.now_ns()
+        let text = ocr_bgra(pixels, fw.to_i32(), fh.to_i32(), settings.upscale.to_i32())
+        let t1 = std.perf.now_ns()
+        if text.trim().len() == 0u64 {
+            Db.close(db)
+            out_line("capture-once: fixture OCR empty (${(t1 - t0) / 1000000u64} ms)")
+            return 2u8
+        }
+        let ts = Br.br_now_unix()
+        let seq = (ts % 100000i64).to_u64()
+        let id = store_frame(db, dir, settings, pixels, fw.to_i32(), fh.to_i32(), text, "fixture.exe", "bloodrewind OCR fixture", ts, seq)
+        let t2 = std.perf.now_ns()
+        let st = stats(db)
+        Db.close(db)
+        if id > 0i64 {
+            out_line("capture-once: fixture stored frame id=${id}; OCR ${(t1 - t0) / 1000000u64} ms, total ${(t2 - t0) / 1000000u64} ms, frames in db: ${st.frames}")
+            0u8
+        } else {
+            out_line("capture-once: fixture store failed")
+            1u8
+        }
+    } else {
+        let t0 = std.perf.now_ns()
+        let seq = (Br.br_now_unix() % 100000i64).to_u64()
+        let r = capture_and_ingest(db, dir, settings, seq)
+        let t1 = std.perf.now_ns()
+        let st = stats(db)
+        Db.close(db)
+        if r > 0i64 {
+            out_line("capture-once: stored frame id=${r} in ${(t1 - t0) / 1000000u64} ms (frames in db: ${st.frames})")
+            0u8
+        } else if r == -2i64 {
+            out_line("capture-once: screen is blank/off (no text captured, nothing stored)")
+            2u8
+        } else if r == -3i64 {
+            out_line("capture-once: foreground window is excluded (self/password manager/private)")
+            2u8
+        } else if r == -4i64 {
+            out_line("capture-once: no text recognized on screen (nothing stored)")
+            2u8
+        } else {
+            let err = last_error()
+            out_line("capture-once: failed (${r}) ${err}")
+            1u8
+        }
+    }
+}

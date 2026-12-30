@@ -1,0 +1,346 @@
+namespace bloodrewind
+
+// SQLite storage through the Windows system winsqlite3.dll (SQLite 3.53.x, FTS5 enabled).
+// Writer connection: capture worker. Reader connection: UI / CLI (WAL allows both at once).
+
+const SQLITE_ROW: i32 = 100i32
+const SQLITE_DONE: i32 = 101i32
+const SQLITE_NULL: i32 = 5i32
+
+shareable extern service Sql {
+    fn sqlite3_open_v2(@ptr name: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn sqlite3_close(db: u64) -> i32 = "sqlite3_close"
+    fn sqlite3_errmsg(db: u64) -> std.ffi.Ptr<u8> = "sqlite3_errmsg"
+    fn sqlite3_prepare_v2(db: u64, @ptr sql: [u8], n: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn sqlite3_bind_int64(stmt: u64, idx: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn sqlite3_bind_text(stmt: u64, idx: i32, @ptr text: [u8], n: i32, destructor: i64) -> i32 = "sqlite3_bind_text"
+    fn sqlite3_bind_blob(stmt: u64, idx: i32, @ptr data: [u8], n: i32, destructor: i64) -> i32 = "sqlite3_bind_blob"
+    fn sqlite3_bind_null(stmt: u64, idx: i32) -> i32 = "sqlite3_bind_null"
+    fn sqlite3_step(stmt: u64) -> i32 = "sqlite3_step"
+    fn sqlite3_reset(stmt: u64) -> i32 = "sqlite3_reset"
+    fn sqlite3_finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn sqlite3_column_int64(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64"
+    fn sqlite3_column_text(stmt: u64, col: i32) -> std.ffi.Ptr<u8> = "sqlite3_column_text"
+    fn sqlite3_column_blob(stmt: u64, col: i32) -> std.ffi.Ptr<u8> = "sqlite3_column_blob"
+    fn sqlite3_column_bytes(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes"
+    fn sqlite3_column_type(stmt: u64, col: i32) -> i32 = "sqlite3_column_type"
+    fn sqlite3_last_insert_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn sqlite3_changes(db: u64) -> i32 = "sqlite3_changes"
+    fn memcpy(@ptr dst: [u8], src: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
+}
+
+@derive(Copy)
+pub struct Db {
+    pub h: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct Stmt {
+    pub s: u64 = 0u64
+}
+
+pub fn Db.open(path: str, writer: bool) -> Option<Db> needs { Sql } {
+    let p = zb(path)
+    let h: u64 = 0u64
+    // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE = 6, SQLITE_OPEN_READONLY = 1
+    let flags = if writer { 6i32 } else { 1i32 }
+    let rc = Sql.sqlite3_open_v2(p, mut h, flags, 0u64)
+    if rc != 0i32 {
+        if h != 0u64 { let _ = Sql.sqlite3_close(h) }
+        return .None
+    }
+    .Some(Db { h: h })
+}
+
+pub fn Db.close(db: Db) needs { Sql } {
+    if db.h != 0u64 { let _ = Sql.sqlite3_close(db.h) }
+}
+
+pub fn Db.errmsg(db: Db) -> str needs { Sql } {
+    if db.h == 0u64 { return "no db" }
+    let p = Sql.sqlite3_errmsg(db.h)
+    let out: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let i = 0u64
+    while i < 255u64 {
+        let _ = Sql.memcpy(out[i..i + 1u64], p, 1u64)
+        if out[i] == 0u8 { break }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out[0u64..i])
+}
+
+pub fn Stmt.prepare(db: Db, sql: str) -> Stmt needs { Sql } {
+    let bytes: Vec<u8> = std.bytes.of_str(sql)
+    let s: u64 = 0u64
+    let rc = Sql.sqlite3_prepare_v2(db.h, bytes, sql.len().to_i32(), mut s, 0u64)
+    if rc != 0i32 { return Stmt { s: 0u64 } }
+    Stmt { s: s }
+}
+
+pub fn Stmt.finalize(st: Stmt) needs { Sql } {
+    if st.s != 0u64 { let _ = Sql.sqlite3_finalize(st.s) }
+}
+
+pub fn Stmt.reset(st: Stmt) needs { Sql } {
+    if st.s != 0u64 { let _ = Sql.sqlite3_reset(st.s) }
+}
+
+pub fn Stmt.bind_int(st: Stmt, idx: i32, v: i64) -> bool needs { Sql } {
+    Sql.sqlite3_bind_int64(st.s, idx, v) == 0i32
+}
+
+pub fn Stmt.bind_text(st: Stmt, idx: i32, v: str) -> bool needs { Sql } {
+    // SQLITE_TRANSIENT (-1): SQLite makes its own copy before returning.
+    Sql.sqlite3_bind_text(st.s, idx, v, v.len().to_i32(), -1i64) == 0i32
+}
+
+pub fn Stmt.bind_blob_or_null(st: Stmt, idx: i32, data: [u8]) -> bool needs { Sql } {
+    if data.len() == 0u64 { return Sql.sqlite3_bind_null(st.s, idx) == 0i32 }
+    Sql.sqlite3_bind_blob(st.s, idx, data, data.len().to_i32(), -1i64) == 0i32
+}
+
+pub fn Stmt.step(st: Stmt) -> i32 needs { Sql } {
+    if st.s == 0u64 { return -1i32 }
+    Sql.sqlite3_step(st.s)
+}
+
+pub fn Stmt.col_int(st: Stmt, col: i32) -> i64 needs { Sql } {
+    Sql.sqlite3_column_int64(st.s, col)
+}
+
+pub fn Stmt.col_text(st: Stmt, col: i32) -> str needs { Sql } {
+    if Sql.sqlite3_column_type(st.s, col) == SQLITE_NULL { return "" }
+    let n = Sql.sqlite3_column_bytes(st.s, col)
+    if n <= 0i32 { return "" }
+    let p = Sql.sqlite3_column_text(st.s, col)
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    let _ = Sql.memcpy(buf[0u64..n.to_u64()], p, n.to_u64())
+    std.text.from_utf8_lossy(buf)
+}
+
+pub fn Stmt.col_blob(st: Stmt, col: i32) -> Vec<u8> needs { Sql } {
+    let n = Sql.sqlite3_column_bytes(st.s, col)
+    if n <= 0i32 { return Vec.new<u8>() }
+    let p = Sql.sqlite3_column_blob(st.s, col)
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    let _ = Sql.memcpy(buf[0u64..n.to_u64()], p, n.to_u64())
+    buf
+}
+
+pub fn Db.exec(db: Db, sql: str) -> bool needs { Sql } {
+    if db.h == 0u64 { return false }
+    let st = Stmt.prepare(db, sql)
+    if st.s == 0u64 { return false }
+    let ok = false
+    let s = Stmt.step(st)
+    if s == SQLITE_ROW || s == SQLITE_DONE { ok = true }
+    Stmt.finalize(st)
+    ok
+}
+
+pub fn init_schema(db: Db) -> bool needs { Sql } {
+    let ok = true
+    if !Db.exec(db, "PRAGMA busy_timeout=3000") { ok = false }
+    if !Db.exec(db, "PRAGMA journal_mode=WAL") { ok = false }
+    if !Db.exec(db, "PRAGMA synchronous=NORMAL") { ok = false }
+    if !Db.exec(db, "CREATE TABLE IF NOT EXISTS frames(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, app TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', shot TEXT NOT NULL, thumb BLOB, chars INTEGER NOT NULL DEFAULT 0)") { ok = false }
+    if !Db.exec(db, "CREATE VIRTUAL TABLE IF NOT EXISTS frames_fts USING fts5(text)") { ok = false }
+    ok
+}
+
+// Insert one frame + its OCR text in a single transaction. Returns the new frame id, or -1.
+pub fn insert_frame(writer: Db, ts: i64, app: str, title: str, shot: str, thumb: [u8], text: str) -> i64 needs { Sql } {
+    if writer.h == 0u64 { return -1i64 }
+    if !Db.exec(writer, "BEGIN IMMEDIATE") { return -1i64 }
+
+    let st = Stmt.prepare(writer, "INSERT INTO frames(ts, app, title, shot, thumb, chars) VALUES (?, ?, ?, ?, ?, ?)")
+    let s = if st.s != 0u64 {
+        let _ = Stmt.bind_int(st, 1i32, ts)
+        let _ = Stmt.bind_text(st, 2i32, app)
+        let _ = Stmt.bind_text(st, 3i32, title)
+        let _ = Stmt.bind_text(st, 4i32, shot)
+        let _ = Stmt.bind_blob_or_null(st, 5i32, thumb)
+        let _ = Stmt.bind_int(st, 6i32, text.len().to_i64())
+        Stmt.step(st)
+    } else { -1i32 }
+    Stmt.finalize(st)
+    if s != SQLITE_DONE {
+        let _ = Db.exec(writer, "ROLLBACK")
+        return -1i64
+    }
+    // last_insert_rowid belongs to the connection; read it before preparing anything else.
+    let id = 0i64
+    let st_id = Stmt.prepare(writer, "SELECT last_insert_rowid()")
+    if st_id.s != 0u64 {
+        if Stmt.step(st_id) == SQLITE_ROW { id = Stmt.col_int(st_id, 0i32) }
+        Stmt.finalize(st_id)
+    }
+    if id <= 0i64 {
+        let _ = Db.exec(writer, "ROLLBACK")
+        return -1i64
+    }
+
+    let st2 = Stmt.prepare(writer, "INSERT INTO frames_fts(rowid, text) VALUES (?, ?)")
+    let s2 = if st2.s != 0u64 {
+        let _ = Stmt.bind_int(st2, 1i32, id)
+        let _ = Stmt.bind_text(st2, 2i32, text)
+        Stmt.step(st2)
+    } else { -1i32 }
+    Stmt.finalize(st2)
+    if s2 != SQLITE_DONE {
+        let _ = Db.exec(writer, "ROLLBACK")
+        return -1i64
+    }
+    if !Db.exec(writer, "COMMIT") {
+        let _ = Db.exec(writer, "ROLLBACK")
+        return -1i64
+    }
+    id
+}
+
+fn read_hit(st: Stmt, has_snippet: bool) -> Hit needs { bloodrewind.Sql, bloodrewind.Br } {
+    let snip = if has_snippet { strip_marks(Stmt.col_text(st, 6i32)) } else { "" }
+    Hit {
+        id: Stmt.col_int(st, 0i32),
+        ts: Stmt.col_int(st, 1i32),
+        app: Stmt.col_text(st, 2i32),
+        title: Stmt.col_text(st, 3i32),
+        shot: Stmt.col_text(st, 4i32),
+        chars: Stmt.col_int(st, 5i32),
+        snippet: snip,
+        when: local_time(Stmt.col_int(st, 1i32), 2i32),
+    }
+}
+
+pub fn search(db: Db, query: str, limit: u64) -> Vec<Hit> needs { Sql, Br } {
+    let out: Vec<Hit> = Vec.new<Hit>()
+    if db.h == 0u64 { return out }
+    let q = fts_query(query)
+    if q.len() == 0u64 { return recent(db, limit) }
+    let st = Stmt.prepare(db, "SELECT f.id, f.ts, f.app, f.title, f.shot, f.chars, snippet(frames_fts, 0, '[[', ']]', '…', 24) FROM frames_fts JOIN frames f ON f.id = frames_fts.rowid WHERE frames_fts MATCH ? ORDER BY rank LIMIT ?")
+    if st.s == 0u64 { return out }
+    let _ = Stmt.bind_text(st, 1i32, q)
+    let _ = Stmt.bind_int(st, 2i32, limit.to_i64())
+    loop {
+        let s = Stmt.step(st)
+        if s == SQLITE_ROW {
+            out.push(read_hit(st, true))
+        } else {
+            break
+        }
+    }
+    Stmt.finalize(st)
+    out
+}
+
+pub fn recent(db: Db, limit: u64) -> Vec<Hit> needs { Sql, Br } {
+    let out: Vec<Hit> = Vec.new<Hit>()
+    if db.h == 0u64 { return out }
+    let st = Stmt.prepare(db, "SELECT id, ts, app, title, shot, chars FROM frames ORDER BY id DESC LIMIT ?")
+    if st.s == 0u64 { return out }
+    let _ = Stmt.bind_int(st, 1i32, limit.to_i64())
+    loop {
+        let s = Stmt.step(st)
+        if s == SQLITE_ROW {
+            out.push(read_hit(st, false))
+        } else {
+            break
+        }
+    }
+    Stmt.finalize(st)
+    out
+}
+
+pub fn get_thumb(db: Db, id: i64) -> Vec<u8> needs { Sql } {
+    if db.h == 0u64 { return Vec.new<u8>() }
+    let st = Stmt.prepare(db, "SELECT thumb FROM frames WHERE id = ?")
+    if st.s == 0u64 { return Vec.new<u8>() }
+    let _ = Stmt.bind_int(st, 1i32, id)
+    let result = if Stmt.step(st) == SQLITE_ROW { Stmt.col_blob(st, 0i32) } else { Vec.new<u8>() }
+    Stmt.finalize(st)
+    result
+}
+
+pub fn stats(db: Db) -> Stats needs { Sql } {
+    let st = Stmt.prepare(db, "SELECT count(*), COALESCE(MIN(ts), 0), COALESCE(MAX(ts), 0), COALESCE(SUM(chars), 0) FROM frames")
+    let out = Stats { frames: 0i64, min_ts: 0i64, max_ts: 0i64, chars: 0i64 }
+    if st.s != 0u64 {
+        if Stmt.step(st) == SQLITE_ROW {
+            out.frames = Stmt.col_int(st, 0i32)
+            out.min_ts = Stmt.col_int(st, 1i32)
+            out.max_ts = Stmt.col_int(st, 2i32)
+            out.chars = Stmt.col_int(st, 3i32)
+        }
+        Stmt.finalize(st)
+    }
+    out
+}
+
+fn collect_shots(db: Db, where_sql: str, cutoff: i64) -> Vec<str> needs { Sql } {
+    let shots: Vec<str> = Vec.new<str>()
+    let st = Stmt.prepare(db, where_sql)
+    if st.s == 0u64 { return shots }
+    if where_sql.contains("?") { let _ = Stmt.bind_int(st, 1i32, cutoff) }
+    loop {
+        let s = Stmt.step(st)
+        if s == SQLITE_ROW {
+            shots.push(Stmt.col_text(st, 0i32))
+        } else { break }
+    }
+    Stmt.finalize(st)
+    shots
+}
+
+fn exec_params(db: Db, sql: str, cutoff: i64) -> bool needs { Sql } {
+    let st = Stmt.prepare(db, sql)
+    if st.s == 0u64 { return false }
+    if sql.contains("?") { let _ = Stmt.bind_int(st, 1i32, cutoff) }
+    let s = Stmt.step(st)
+    let ok = s == SQLITE_DONE || s == SQLITE_ROW
+    Stmt.finalize(st)
+    ok
+}
+
+// Delete frames with ts < cutoff. Returns (relative shot paths to delete, frames removed).
+pub fn prune(db: Db, cutoff: i64) -> (Vec<str>, i64) needs { Sql } {
+    let shots = collect_shots(db, "SELECT shot FROM frames WHERE ts < ?", cutoff)
+    let removed: i64 = 0i64
+    if !Db.exec(db, "BEGIN IMMEDIATE") { return (shots, 0i64) }
+    let ok1 = exec_params(db, "DELETE FROM frames_fts WHERE rowid IN (SELECT id FROM frames WHERE ts < ?)", cutoff)
+    let ok2 = exec_params(db, "DELETE FROM frames WHERE ts < ?", cutoff)
+    if !ok1 || !ok2 {
+        let _ = Db.exec(db, "ROLLBACK")
+        return (shots, 0i64)
+    }
+    // Read changes() before COMMIT so it still reflects the DELETE FROM frames statement.
+    let st = Stmt.prepare(db, "SELECT changes()")
+    if st.s != 0u64 {
+        if Stmt.step(st) == SQLITE_ROW { removed = Stmt.col_int(st, 0i32) }
+        Stmt.finalize(st)
+    }
+    let _ = Db.exec(db, "COMMIT")
+    (shots, removed)
+}
+
+// Delete everything. Returns (all relative shot paths, frames removed).
+pub fn wipe_all(db: Db) -> (Vec<str>, i64) needs { Sql } {
+    let shots = collect_shots(db, "SELECT shot FROM frames", 0i64)
+    let removed: i64 = 0i64
+    if !Db.exec(db, "BEGIN IMMEDIATE") { return (shots, 0i64) }
+    let ok1 = Db.exec(db, "DELETE FROM frames_fts")
+    let ok2 = Db.exec(db, "DELETE FROM frames")
+    if !ok1 || !ok2 {
+        let _ = Db.exec(db, "ROLLBACK")
+        return (shots, 0i64)
+    }
+    let st = Stmt.prepare(db, "SELECT changes()")
+    if st.s != 0u64 {
+        if Stmt.step(st) == SQLITE_ROW { removed = Stmt.col_int(st, 0i32) }
+        Stmt.finalize(st)
+    }
+    let _ = Db.exec(db, "COMMIT")
+    (shots, removed)
+}
+
+
+

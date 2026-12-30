@@ -1,0 +1,111 @@
+namespace bloodrewind
+
+// Native bridge (native/bridge.cpp) behind a C ABI. All functions are thread-safe.
+shareable extern service Br {
+    fn br_language_count() -> i32 = "br_language_count"
+    fn br_max_dimension() -> i32 = "br_max_dimension"
+    fn br_last_error(@ptr mut out: [u8], cap: i32) -> i32 = "br_last_error"
+    fn br_ocr_bgra(@ptr bgra: [u8], width: i32, height: i32, stride: i32, scale: i32, @ptr mut out: [u8], cap: i32) -> i32 = "br_ocr_bgra"
+    fn br_ocr_file(@ptr path: [u8], @ptr mut out: [u8], cap: i32) -> i32 = "br_ocr_file"
+    fn br_screen_width() -> i32 = "br_screen_width"
+    fn br_screen_height() -> i32 = "br_screen_height"
+    fn br_capture_bgra(@ptr out: [u8], cap: i32) -> i32 = "br_capture_bgra"
+    fn br_frame_diff_permille(@ptr prev: [u8], @ptr cur: [u8], len: i32) -> i32 = "br_frame_diff_permille"
+    fn br_frame_ink_permille(@ptr buf: [u8], len: i32) -> i32 = "br_frame_ink_permille"
+    fn br_foreground(@ptr mut exe_out: [u8], exe_cap: i32, @ptr mut title_out: [u8], title_cap: i32) -> i32 = "br_foreground"
+    fn br_save_jpeg(@ptr bgra: [u8], w: i32, h: i32, stride: i32, @ptr path: [u8], quality: i32) -> i32 = "br_save_jpeg"
+    fn br_thumb_jpeg(@ptr bgra: [u8], w: i32, h: i32, stride: i32, max_w: i32, quality: i32, @ptr mut out: [u8], out_cap: i32) -> i32 = "br_thumb_jpeg"
+    fn br_decode_jpeg_rgba(@ptr jpeg: [u8], jpeg_len: i32, @ptr mut out: [u8], out_cap: i32, mut out_w: i32, mut out_h: i32) -> i32 = "br_decode_jpeg_rgba"
+    fn br_tray_init() -> i32 = "br_tray_init"
+    fn br_tray_set_state(state: i32) = "br_tray_set_state"
+    fn br_tray_poll() -> i32 = "br_tray_poll"
+    fn br_tray_exit() = "br_tray_exit"
+    fn br_now_unix() -> i64 = "br_now_unix"
+    fn br_fmt_time(ts: i64, kind: i32, @ptr mut out: [u8], cap: i32) -> i32 = "br_fmt_time"
+    fn br_sleep_ms(ms: i32) = "br_sleep_ms"
+    fn br_flag_get(id: i32) -> i64 = "br_flag_get"
+    fn br_flag_set(id: i32, value: i64) = "br_flag_set"
+    fn br_stat_get(id: i32) -> i64 = "br_stat_get"
+    fn br_stat_add(id: i32, delta: i64) = "br_stat_add"
+    fn br_stat_set(id: i32, value: i64) = "br_stat_set"
+    fn br_open_path(@ptr path: [u8]) -> i32 = "br_open_path"
+    fn br_delete_file(@ptr path: [u8]) -> i32 = "br_delete_file"
+    fn br_file_size(@ptr path: [u8]) -> i64 = "br_file_size"
+    fn br_make_dirs(@ptr path: [u8]) -> i32 = "br_make_dirs"
+    fn br_focus_palette() -> i32 = "br_focus_palette"
+    fn br_copy(@ptr dst: [u8], @ptr src: [u8], len: i32) = "br_copy"
+    fn br_hide_console_if_owned() -> i32 = "br_hide_console_if_owned"
+}
+
+// Flag ids shared by UI and capture worker.
+pub const FLAG_PAUSED: i32 = 0i32
+pub const FLAG_STOP: i32 = 1i32
+pub const FLAG_OVERLAY_VISIBLE: i32 = 2i32
+
+// Stat ids (counters exposed in the palette footer / --stats).
+pub const STAT_INGESTED: i32 = 0i32
+pub const STAT_SKIPPED: i32 = 1i32
+pub const STAT_ERRORS: i32 = 2i32
+pub const STAT_LAST_OCR_MS: i32 = 3i32
+pub const STAT_LAST_CAPTURE_MS: i32 = 4i32
+pub const STAT_LAST_INGEST_MS: i32 = 5i32
+
+// Tray events returned by br_tray_poll (bitmask).
+pub const TRAY_SEARCH: i32 = 1i32
+pub const TRAY_TOGGLE_PAUSE: i32 = 2i32
+pub const TRAY_QUIT: i32 = 4i32
+
+// UTF-8 string -> NUL-terminated bytes for C ABI calls.
+pub fn zb(s: str) -> Vec<u8> {
+    let v: Vec<u8> = std.bytes.of_str(s)
+    v.push_byte(0u8)
+    v
+}
+
+// Read a NUL-terminated (or length-bounded) UTF-8 buffer into an owned string.
+pub fn buf_str(buf: [u8], n: i32) -> str {
+    if n <= 0i32 { return "" }
+    let k = n.to_u64()
+    std.text.from_utf8_lossy(buf[0u64..k])
+}
+
+// OCR a PNG file; returns "" on error.
+pub fn ocr_file(path: str) -> str needs { Br } {
+    let p = zb(path)
+    let out: Vec<u8> = Vec.filled<u8>(262144u64, 0u8)
+    let n = Br.br_ocr_file(p, mut out, 262144i32)
+    if n <= 0i32 { return "" }
+    buf_str(out, n)
+}
+
+// OCR a top-down BGRA buffer. scale 1 or 2. Returns "" on error / empty.
+pub fn ocr_bgra(pixels: [u8], w: i32, h: i32, scale: i32) -> str needs { Br } {
+    let out: Vec<u8> = Vec.filled<u8>(262144u64, 0u8)
+    let n = Br.br_ocr_bgra(pixels, w, h, w * 4i32, scale, mut out, 262144i32)
+    if n <= 0i32 { return "" }
+    buf_str(out, n)
+}
+
+pub fn last_error() -> str needs { Br } {
+    let out: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let n = Br.br_last_error(mut out, 1024i32)
+    buf_str(out, n)
+}
+
+pub fn local_time(ts: i64, kind: i32) -> str needs { Br } {
+    let out: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let n = Br.br_fmt_time(ts, kind, mut out, 64i32)
+    buf_str(out, n)
+}
+
+pub fn now_unix() -> i64 needs { Br } {
+    Br.br_now_unix()
+}
+
+pub fn foreground() -> (str, str) needs { Br } {
+    let exe: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let title: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let n = Br.br_foreground(mut exe, 512i32, mut title, 1024i32)
+    if n < 0i32 { return ("", "") }
+    (buf_str(exe, n), buf_str(title, 1024i32))
+}

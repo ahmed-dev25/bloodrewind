@@ -1,0 +1,18 @@
+Package {
+    name: "bloodrewind"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    entry: "bloodrewind.main"
+    caps: [.Stdio, .Env, .Fs, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["br_*", "sqlite3_*", "memcpy"]
+        windows: Link {
+            libs: ["bloodrewind_bridge", "winsqlite3", "gdiplus", "ole32", "shell32", "user32", "gdi32"]
+            lib_dirs: ["native"]
+        }
+    }
+}

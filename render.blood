@@ -1,0 +1,172 @@
+namespace bloodrewind
+
+// Search palette rendering (pkg/ui). Also used by the headless --snapshot mode.
+
+pub const WIN_W: f32 = 780.0
+pub const WIN_H: f32 = 580.0
+pub const MAX_RESULTS: u64 = 20u64
+pub const MAX_THUMBS: u64 = 12u64
+
+fn c_bg() -> ui.Color { ui.Color.srgb(13u8, 11u8, 14u8, 1.0) }
+fn c_surface() -> ui.Color { ui.Color.srgb(24u8, 20u8, 26u8, 1.0) }
+fn c_surface_hi() -> ui.Color { ui.Color.srgb(34u8, 28u8, 37u8, 1.0) }
+fn c_border() -> ui.Color { ui.Color.srgb(62u8, 48u8, 62u8, 0.85) }
+fn c_text() -> ui.Color { ui.Color.srgb(245u8, 240u8, 243u8, 1.0) }
+fn c_muted() -> ui.Color { ui.Color.srgb(166u8, 150u8, 160u8, 1.0) }
+fn c_accent() -> ui.Color { ui.Color.srgb(224u8, 36u8, 62u8, 1.0) }
+fn c_accent_soft() -> ui.Color { ui.Color.srgb(224u8, 36u8, 62u8, 0.18) }
+fn c_green() -> ui.Color { ui.Color.srgb(86u8, 211u8, 134u8, 1.0) }
+fn c_amber() -> ui.Color { ui.Color.srgb(240u8, 186u8, 86u8, 1.0) }
+
+fn draw_row(s: UiState, i: u64, mut v: ui.View<UiMsg>) {
+    let hit = s.hits[i]
+    let selected = i.to_i64() == s.selected
+    let row_bg = if selected { c_accent_soft() } else { c_surface() }
+    let row_border = if selected { c_accent() } else { c_border() }
+    let row_style = v.style(ui.Style {
+        bg: .Some(row_bg)
+        hover_bg: .Some(c_surface_hi())
+        pressed_bg: .Some(c_surface_hi())
+        border: .Some(row_border)
+        border_w: if selected { 1.2 } else { 0.7 }
+        radius: 12.0
+        pad: ui.Insets.all(8.0)
+    })
+    v.row("row_${i}", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 92.0 }, gap: 12.0, align: .Center, style: row_style }) { mut v =>
+        v.on_click(UiMsg.OpenRow { id: hit.id })
+        // thumbnail / placeholder
+        let has_thumb = i < s.thumb_ids.len()
+        let img_ok = has_thumb && !s.thumb_ids[i].is_none()
+        if img_ok {
+            v.col("thumb_${i}", ui.Box { w: ui.Sizing.Fixed { pt: 148.0 }, h: ui.Sizing.Fixed { pt: 84.0 }, gap: 0.0, style: v.style(ui.Style { bg: .Some(c_surface_hi()), radius: 8.0 }) }) { mut v =>
+                v.image("img_${i}", ui.Size { w: 148.0, h: 84.0 }, s.thumb_ids[i])
+            }
+        } else {
+            let ph = v.style(ui.Style { bg: .Some(c_surface_hi()), radius: 8.0, border: .Some(c_border()), border_w: 0.7, font: ui.Font.aligned(8.5, ui.FACE_REGULAR, .Center), color: .Some(c_muted()) })
+            v.col("thumb_ph_${i}", ui.Box { w: ui.Sizing.Fixed { pt: 148.0 }, h: ui.Sizing.Fixed { pt: 84.0 }, gap: 0.0, justify: .Center, align: .Center, style: ph }) { mut v =>
+                v.text("ph_txt_${i}", "no preview", ph)
+            }
+        }
+        // text block
+        let st_when = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Left), color: .Some(c_text()) })
+        let st_app = v.style(ui.Style { font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Left), color: .Some(c_accent()) })
+        let st_title = v.style(ui.Style { font: ui.Font.aligned(9.0, ui.FACE_REGULAR, .Left), color: .Some(c_muted()) })
+        let st_snip = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Left), color: .Some(if selected { c_text() } else { ui.Color.srgb(214u8, 204u8, 212u8, 1.0) }) })
+        v.col("txt_${i}", ui.Box { w: .Fill, h: .Fill, gap: 3.0, justify: .Center }) { mut v =>
+            v.row("meta_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("when_${i}", hit.when, st_when)
+                let app = if hit.app.len() > 0u64 { clip_text(hit.app, 28u64) } else { "unknown".clone() }
+                v.text("app_${i}", app, st_app)
+                if hit.title.len() > 0u64 {
+                    v.text("title_${i}", clip_text(hit.title, 64u64), st_title)
+                }
+            }
+            if hit.snippet.len() > 0u64 {
+                v.text("snip_${i}", clip_text(hit.snippet, 170u64), st_snip)
+            }
+        }
+    }
+}
+
+fn draw_empty(s: UiState, mut v: ui.View<UiMsg>) {
+    let st_card = v.style(ui.Style { bg: .Some(c_surface()), border: .Some(c_border()), border_w: 0.8, radius: 14.0, pad: ui.Insets.all(22.0) })
+    let st_h = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Left), color: .Some(c_text()) })
+    let st_b = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Left), color: .Some(c_muted()) })
+    let st_hint = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_MEDIUM, .Left), color: .Some(c_accent()) })
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, justify: .Center, align: .Center }) { mut v =>
+        v.col("card", ui.Box { w: ui.Sizing.Fixed { pt: 560.0 }, h: .Hug, gap: 10.0, style: st_card }) { mut v =>
+            if s.query.trim().len() > 0u64 {
+                v.text("empty_h", "No matches for \"${clip_text(s.query.trim(), 60u64)}\"", st_h)
+                v.text("empty_b", "Try a shorter word, a different spelling, or just one term. OCR is very good on normal UI text and weaker on tiny terminal fonts.", st_b)
+                v.text("empty_hint", "Tip: every match is ranked newest-first; press Esc to close.", st_hint)
+            } else if s.frames == 0i64 {
+                v.text("empty_h", "Nothing recorded yet", st_h)
+                v.text("empty_b", "BloodRewind is running in the background. Every few seconds it captures the screen, reads the text locally with Windows OCR and stores it in a private SQLite file on this PC.", st_b)
+                v.text("empty_b2", "No cloud. No AI model. No account. No network capability.", st_b)
+                v.text("empty_hint", "Leave this open or press Esc, use your PC normally, then press Ctrl+Shift+Space and search for a word you saw.", st_hint)
+            } else {
+                v.text("empty_h", "Search your screen memory", st_h)
+                v.text("empty_b", "Type any word you saw on screen. BloodRewind matches against the OCR text of every captured frame and ranks the best results first.", st_b)
+                v.text("empty_hint", "Try a name, an invoice number, an error code, or the title of a page you closed.", st_hint)
+            }
+        }
+    }
+}
+
+pub fn draw_palette(s: UiState, mut v: ui.View<UiMsg>) {
+    let root = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.all(18.0) })
+    let st_brand = v.style(ui.Style { font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Left), color: .Some(c_text()) })
+    let st_tag = v.style(ui.Style { font: ui.Font.aligned(9.0, ui.FACE_REGULAR, .Left), color: .Some(c_muted()) })
+    let st_state_on = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Left), color: .Some(c_green()) })
+    let st_state_pause = v.style(ui.Style { font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Left), color: .Some(c_amber()) })
+    let st_field = v.style(ui.Style { bg: .Some(c_surface()), border: .Some(c_border()), border_w: 0.9, radius: 12.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 }, font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), color: .Some(c_text()) })
+    let st_info = v.style(ui.Style { font: ui.Font.aligned(8.8, ui.FACE_REGULAR, .Left), color: .Some(c_muted()) })
+    let st_info_accent = v.style(ui.Style { font: ui.Font.aligned(8.8, ui.FACE_SEMIBOLD, .Left), color: .Some(c_accent()) })
+    let st_dot_on = v.style(ui.Style { bg: .Some(c_green()), radius: 4.0 })
+    let st_dot_pause = v.style(ui.Style { bg: .Some(c_amber()), radius: 4.0 })
+    let st_brand_dot = v.style(ui.Style { bg: .Some(c_accent()), radius: 5.0 })
+    let st_btn = v.style(ui.Style { bg: .Some(c_surface_hi()), hover_bg: .Some(c_accent_soft()), pressed_bg: .Some(c_accent_soft()), border: .Some(c_border()), border_w: 0.8, radius: 8.0, pad: ui.Insets.xy(11.0, 6.0), font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Center), color: .Some(c_text()) })
+    let st_btn_on = v.style(ui.Style { bg: .Some(c_accent()), hover_bg: .Some(ui.Color.srgb(244u8, 56u8, 82u8, 1.0)), pressed_bg: .Some(c_accent()), radius: 8.0, pad: ui.Insets.xy(11.0, 6.0), font: ui.Font.aligned(9.0, ui.FACE_SEMIBOLD, .Center), color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)) })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, UiMsg.Hide)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, UiMsg.OpenSelected)
+        v.key(ui.KeyIn.Up, ui.Mods {}, UiMsg.MoveSel { delta: -1i64 })
+        v.key(ui.KeyIn.Down, ui.Mods {}, UiMsg.MoveSel { delta: 1i64 })
+
+        // Header
+        v.row("header", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.rect("logo", ui.Box { w: ui.Sizing.Fixed { pt: 10.0 }, h: ui.Sizing.Fixed { pt: 10.0 }, style: st_brand_dot })
+            v.text("brand", "BloodRewind", st_brand)
+            v.text("tag", "local screen memory · offline · no AI", st_tag)
+            v.space()
+            v.rect("state_dot", ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: 8.0 }, style: if s.paused { st_dot_pause } else { st_dot_on } })
+            v.text("state", if s.paused { "Paused" } else { "Recording" }, if s.paused { st_state_pause } else { st_state_on })
+        }
+
+        // Search field
+        v.text_field("search", "Search everything you have seen…", s.field, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 44.0 }, style: st_field }, |move change| UiMsg.Query { change: move change })
+
+        // Result summary / hints
+        v.row("info", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 16.0 }, gap: 8.0, align: .Center }) { mut v =>
+            let info = if s.query.trim().len() > 0u64 {
+                if s.hits.len() == 0u64 { "No matches".clone() } else { "${s.hits.len()} matches for \"${clip_text(s.query.trim(), 40u64)}\"".clone() }
+            } else if s.frames > 0i64 {
+                "Recent screens · ${s.hits.len()} shown · ${s.frames} remembered".clone()
+            } else {
+                "No screens stored yet".clone()
+            }
+            v.text("summary", info, if s.query.trim().len() > 0u64 { st_info_accent } else { st_info })
+            v.space()
+            v.text("hints", "↑ ↓ move   ·   Enter open   ·   Esc close", st_info)
+        }
+
+        // Results / empty state
+        if s.hits.len() == 0u64 {
+            draw_empty(s, mut v)
+        } else {
+            v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+                let i = 0u64
+                while i < s.hits.len() {
+                    draw_row(s, i, mut v)
+                    i += 1u64
+                }
+            })
+        }
+
+        // Footer
+        v.row("footer", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
+            if s.paused {
+                v.text("foot_state", "Paused · screen capture is off", st_state_pause)
+            } else {
+                v.text("foot_state", "Recording every ${s.interval_ms / 1000u64}s · local only", st_state_on)
+            }
+            v.text("foot_stats", "· ${s.frames} screens · ${human_bytes(s.db_bytes)}", st_info)
+            v.space()
+            v.button_styled("btn_pause", if s.paused { "Resume" } else { "Pause" }, if s.paused { st_btn_on } else { st_btn }, UiMsg.TogglePause)
+            v.button_styled("btn_folder", "Open folder", st_btn, UiMsg.OpenFolder)
+            v.button_styled("btn_quit", "Quit", st_btn, UiMsg.Quit)
+        }
+    }
+}
+

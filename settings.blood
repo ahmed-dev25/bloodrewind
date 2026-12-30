@@ -1,0 +1,80 @@
+namespace bloodrewind
+
+// settings.json is a small, human-editable file in %LOCALAPPDATA%\BloodRewind.
+// Parsing is deliberately tolerant: missing keys keep their default, bad values are clamped.
+
+pub fn default_settings_json() -> str {
+    "{\n  \"interval_ms\": 4000,\n  \"upscale\": 2,\n  \"jpeg_quality\": 75,\n  \"thumb_width\": 320,\n  \"thumb_quality\": 55,\n  \"retention_days\": 7\n}\n"
+}
+
+fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// Find `"key"` then the first number after ':' (stops at , or } or newline).
+fn json_u64(text: str, quoted_key: str) -> Option<u64> {
+    let hay: [u8] = std.bytes.of_str(text)
+    let key: [u8] = std.bytes.of_str(quoted_key)
+    let at = index_of(hay, key)
+    if at < 0i64 { return .None }
+    let n = hay.len().to_i64()
+    let i = at + key.len().to_i64()
+    // find ':'
+    let colon = -1i64
+    let j = i
+    while j < n && j < i + 8i64 {
+        if hay[j.to_u64()] == 58u8 { colon = j; break }
+        j += 1i64
+    }
+    if colon < 0i64 { return .None }
+    let k = colon + 1i64
+    let s = std.bytes.Bytes.new()
+    let p = k
+    while p < n {
+        let b = hay[p.to_u64()]
+        if b >= 48u8 && b <= 57u8 {
+            s.push_byte(b)
+        } else if s.len() == 0u64 && (b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8) {
+            // leading whitespace
+        } else {
+            break
+        }
+        p += 1i64
+    }
+    if s.len() == 0u64 { return .None }
+    parse_u64(std.text.from_utf8_lossy(s.view_of()))
+}
+
+pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    let s = Settings {}
+    let exists = match (try std.sys.Fs.exists(path)) {
+        .Ok(v) => v
+        .Err(_) => return s
+    }
+    if !exists { return s }
+    let txt = match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes)
+        .Err(_) => return s
+    }
+    if json_u64(txt, "\"interval_ms\"") is .Some(v) { s.interval_ms = clamp_u64(v, 1500u64, 60000u64) }
+    if json_u64(txt, "\"upscale\"") is .Some(v) { s.upscale = clamp_u64(v, 1u64, 2u64) }
+    if json_u64(txt, "\"jpeg_quality\"") is .Some(v) { s.jpeg_quality = clamp_u64(v, 30u64, 95u64) }
+    if json_u64(txt, "\"thumb_width\"") is .Some(v) { s.thumb_width = clamp_u64(v, 120u64, 480u64) }
+    if json_u64(txt, "\"thumb_quality\"") is .Some(v) { s.thumb_quality = clamp_u64(v, 30u64, 90u64) }
+    if json_u64(txt, "\"retention_days\"") is .Some(v) { s.retention_days = clamp_u64(v, 1u64, 365u64) }
+    s
+}
+
+pub fn save_default_settings(path: str) needs { std.sys.Fs } {
+    let exists = match (try std.sys.Fs.exists(path)) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    if !exists { let _ = try std.sys.write_text(path, default_settings_json()) }
+}
+
+pub fn settings_json(s: Settings) -> str {
+    "{\n  \"interval_ms\": ${s.interval_ms},\n  \"upscale\": ${s.upscale},\n  \"jpeg_quality\": ${s.jpeg_quality},\n  \"thumb_width\": ${s.thumb_width},\n  \"thumb_quality\": ${s.thumb_quality},\n  \"retention_days\": ${s.retention_days}\n}\n"
+}
+
+

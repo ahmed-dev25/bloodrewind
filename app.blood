@@ -1,0 +1,468 @@
+namespace bloodrewind
+
+// UI state machine, global hotkeys, tray polling, thumbnails and the GUI loop.
+
+const HK_SEARCH: i32 = 1i32
+const HK_PAUSE: i32 = 2i32
+const HK_QUIT: i32 = 3i32
+const VK_SPACE: u32 = 0x20u32
+const VK_P: u32 = 0x50u32
+const VK_Q: u32 = 0x51u32
+
+pub enum UiMsg {
+    Noop
+    Query { change: ui.FieldChange }
+    MoveSel { delta: i64 }
+    OpenSelected
+    OpenRow { id: i64 }
+    Hide
+    TogglePause
+    OpenFolder
+    Quit
+}
+
+pub struct UiState {
+    pub visible: bool
+    pub field: ui.TextField
+    pub query: str
+    pub hits: Vec<Hit>
+    pub thumb_ids: Vec<ui.ImageId>
+    pub selected: i64
+    pub paused: bool
+    pub frames: i64
+    pub db_bytes: i64
+    pub interval_ms: u64
+    pub thumbs_dirty: bool
+    pub pending_search: bool
+    pub pending_open_id: i64
+    pub pending_hide: bool
+    pub pending_toggle_pause: bool
+    pub pending_open_folder: bool
+    pub pending_quit: bool
+    pub quit: bool
+}
+
+pub fn new_ui_state(settings: Settings, paused: bool) -> UiState {
+    UiState {
+        visible: false,
+        field: ui.TextField {},
+        query: "",
+        hits: Vec.new<Hit>(),
+        thumb_ids: Vec.new<ui.ImageId>(),
+        selected: 0i64,
+        paused: paused,
+        frames: 0i64,
+        db_bytes: 0i64,
+        interval_ms: settings.interval_ms,
+        thumbs_dirty: false,
+        pending_search: false,
+        pending_open_id: 0i64,
+        pending_hide: false,
+        pending_toggle_pause: false,
+        pending_open_folder: false,
+        pending_quit: false,
+        quit: false,
+    }
+}
+
+// Pure state update for UI messages (no OS capabilities).
+pub fn on_ui_msg(mut s: UiState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    match move msg {
+        UiMsg.Noop => {}
+        UiMsg.Query { change } => {
+            let _ = s.field.apply_change(change)
+            s.query = s.field.value.clone()
+            s.pending_search = true
+        }
+        UiMsg.MoveSel { delta } => {
+            let n = s.hits.len().to_i64()
+            if n > 0i64 {
+                let x = s.selected + delta
+                s.selected = if x < 0i64 { 0i64 } else if x >= n { n - 1i64 } else { x }
+            }
+        }
+        UiMsg.OpenSelected => {
+            let n = s.hits.len().to_i64()
+            if n > 0i64 && s.selected >= 0i64 && s.selected < n {
+                s.pending_open_id = s.hits[s.selected.to_u64()].id
+            }
+        }
+        UiMsg.OpenRow { id } => { s.pending_open_id = id }
+        UiMsg.Hide => { s.pending_hide = true }
+        UiMsg.TogglePause => { s.pending_toggle_pause = true }
+        UiMsg.OpenFolder => { s.pending_open_folder = true }
+        UiMsg.Quit => { s.pending_quit = true }
+    }
+    move cmds
+}
+
+// ---- state helpers ------------------------------------------------------------
+
+fn refresh_stats(mut s: UiState, reader: Db, dbp: str) needs { bloodrewind.Sql, bloodrewind.Br } {
+    let st = stats(reader)
+    s.frames = st.frames
+    s.db_bytes = Br.br_file_size(zb(dbp))
+}
+
+fn load_results(mut s: UiState, reader: Db) needs { bloodrewind.Sql, bloodrewind.Br } {
+    let q = s.query.trim()
+    let h = if q.len() == 0u64 { recent(reader, MAX_RESULTS) } else { search(reader, s.query.clone(), MAX_RESULTS) }
+    s.hits = h
+    s.selected = 0i64
+    s.thumbs_dirty = true
+}
+
+fn release_thumbs(mut s: UiState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let i = 0u64
+    while i < s.thumb_ids.len() {
+        let id = s.thumb_ids[i]
+        if !id.is_none() { sh.release_image(id) }
+        i += 1u64
+    }
+    s.thumb_ids.clear()
+}
+
+fn upload_thumbs(mut s: UiState, mut sh: ui.Window, reader: Db) needs { ui.WindowHost, bloodrewind.Sql, bloodrewind.Br } {
+    release_thumbs(mut s, mut sh)
+    let n = if s.hits.len() > MAX_THUMBS { MAX_THUMBS } else { s.hits.len() }
+    let i = 0u64
+    while i < n {
+        let blob = get_thumb(reader, s.hits[i].id)
+        let mut_added = false
+        if blob.len() > 0u64 {
+            let rgba: Vec<u8> = Vec.filled<u8>(1048576u64, 0u8)
+            let ow = 0i32
+            let oh = 0i32
+            let rc = Br.br_decode_jpeg_rgba(blob, blob.len().to_i32(), mut rgba, 1048576i32, mut ow, mut oh)
+            if rc == 0i32 && ow > 0i32 && oh > 0i32 {
+                let bytes = ow.to_u64() * oh.to_u64() * 4u64
+                let id = sh.upload_image(rgba[0u64..bytes], ow.to_u64(), oh.to_u64())
+                s.thumb_ids.push(id)
+                mut_added = true
+            }
+        }
+        if !mut_added { s.thumb_ids.push(ui.ImageId.none()) }
+        i += 1u64
+    }
+    s.thumbs_dirty = false
+}
+
+fn toggle_pause(mut s: UiState) needs { bloodrewind.Br } {
+    s.paused = !s.paused
+    Br.br_flag_set(FLAG_PAUSED, if s.paused { 1i64 } else { 0i64 })
+    Br.br_tray_set_state(if s.paused { 1i32 } else { 0i32 })
+    s.pending_toggle_pause = false
+}
+
+fn open_hit(s: UiState, id: i64, dir: str) -> bool needs { bloodrewind.Br } {
+    let i = 0u64
+    while i < s.hits.len() {
+        if s.hits[i].id == id {
+            let path = shot_abs(dir, s.hits[i].shot)
+            let _ = Br.br_open_path(zb(path))
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn do_hide(mut s: UiState, mut sh: ui.Window) needs { ui.WindowHost, bloodrewind.Br } {
+    release_thumbs(mut s, mut sh)
+    s.visible = false
+    s.pending_hide = false
+    Br.br_flag_set(FLAG_OVERLAY_VISIBLE, 0i64)
+    sh.set_visible(false)
+}
+
+fn do_show(mut s: UiState, mut scene: ui.Scene<UiMsg>, mut sh: ui.Window, reader: Db, dbp: str, settings: Settings) -> i32 needs { ui.WindowHost, bloodrewind.Sql, bloodrewind.Br } {
+    s.visible = true
+    s.field = ui.TextField {}
+    s.query = ""
+    s.pending_search = false
+    s.pending_hide = false
+    s.interval_ms = settings.interval_ms
+    Br.br_flag_set(FLAG_OVERLAY_VISIBLE, 1i64)
+    match ui.Window.window_display(sh) {
+        .Some(m) => {
+            let f = m.frame_rect()
+            let x = f.x + (f.w - WIN_W) * 0.5
+            let y = f.y + (f.h - WIN_H) * 0.16
+            let _ = sh.set_panel_origin(x, y)
+        }
+        .None => {}
+    }
+    sh.set_visible(true)
+    // Make the palette the foreground window so typing goes to its search field (the shell's
+    // set_visible only shows the panel; it does not steal foreground on Windows).
+    let focus_rc = Br.br_focus_palette()
+    load_results(mut s, reader)
+    refresh_stats(mut s, reader, dbp)
+    if s.hits.len() > 0u64 { s.thumbs_dirty = true }
+    // focus the search field so the user can type immediately
+    scene.input_with(mut s, .Focus(ui.key("root").child("search")), draw_palette, on_ui_msg)
+    scene.invalidate()
+    focus_rc
+}
+
+// ---- GUI entry ------------------------------------------------------------------
+
+pub fn run_gui_cli() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bloodrewind.Br, bloodrewind.Sql, ui.WindowHost, std.tasks.Tasks } {
+    let _ = Br.br_hide_console_if_owned()
+    let dir = data_dir()
+    let _ = Br.br_make_dirs(zb(dir))
+    let spath = settings_path_in(dir)
+    save_default_settings(spath)
+    let settings = load_settings(spath)
+    let dbp = db_path_in(dir)
+    // Make sure the schema exists before the UI opens its reader connection.
+    let init = Db.open(dbp, true)
+    if init is .None { return 1u8 }
+    let wdb = init ?? Db { h: 0u64 }
+    let schema_ok = init_schema(wdb)
+    Db.close(wdb)
+    if !schema_ok { return 1u8 }
+    run_gui_inner(dir, dbp, settings)
+}
+
+fn dbg_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("bloodrewind: ${s}\n")? } catch { std.sys.IoError { .. } => () }
+}
+
+fn run_gui_inner(dir: str, dbp: str, settings: Settings) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, bloodrewind.Br, bloodrewind.Sql, ui.WindowHost, std.tasks.Tasks } {
+    let rd = match Db.open(dbp, false) {
+        .Some(d) => d
+        .None => return 1u8
+    }
+    let scene = ui.Scene.open_in<UiMsg>(1u64, 256u64, WIN_W, WIN_H)
+    scene.prefer(.Instant)
+    let sh = ui.Window.open(WIN_W, WIN_H, "BloodRewind", ui.tokens.Theme.Dark, ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .Activating })
+    if !sh.is_open() {
+        Db.close(rd)
+        return 2u8
+    }
+    let hk_search = sh.register_hotkey(HK_SEARCH.to_u32(), VK_SPACE, ui.Mods { cmd: true, shift: true })
+    let hk_pause = sh.register_hotkey(HK_PAUSE.to_u32(), VK_P, ui.Mods { cmd: true, shift: true })
+    let hk_quit = sh.register_hotkey(HK_QUIT.to_u32(), VK_Q, ui.Mods { cmd: true, shift: true })
+
+    let tray = Br.br_tray_init()
+    Br.br_tray_set_state(0i32)
+    Br.br_flag_set(FLAG_STOP, 0i64)
+    Br.br_flag_set(FLAG_PAUSED, 0i64)
+    Br.br_flag_set(FLAG_OVERLAY_VISIBLE, 0i64)
+    Br.br_stat_set(STAT_INGESTED, 0i64)
+
+    let s = new_ui_state(settings, false)
+    refresh_stats(mut s, rd, dbp)
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let last_stats_ms = std.sys.Clock.now() / 1_000_000u64
+    let start_ms = last_stats_ms
+
+    // Optional test hooks: fixture pixels for the worker and an auto-quit timer (CI smoke tests).
+    let dbg = match std.sys.Env.var("BLOODREWIND_DEBUG") { .Some(_) => true, .None => false }
+    let autoquit_ms: u64 = match std.sys.Env.var("BLOODREWIND_AUTOQUIT_MS") { .Some(v) => parse_u64(v) ?? 0u64, .None => 0u64 }
+    let fixture: Vec<u8> = Vec.new<u8>()
+    let fw: i32 = 0i32
+    let fh: i32 = 0i32
+    match std.sys.Env.var("BLOODREWIND_FIXTURE_BGRA") {
+        .Some(p) => if p.len() > 0u64 {
+            fw = match std.sys.Env.var("BLOODREWIND_FIXTURE_W") { .Some(v) => (parse_u64(v) ?? 0u64).to_i32(), .None => 0i32 }
+            fh = match std.sys.Env.var("BLOODREWIND_FIXTURE_H") { .Some(v) => (parse_u64(v) ?? 0u64).to_i32(), .None => 0i32 }
+            match (try std.sys.Fs.read(p)) {
+                .Ok(b) => fixture = b
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    if dbg { dbg_out("gui start, tray=${tray}, hotkeys=${hk_search}/${hk_pause}/${hk_quit}") }
+
+    scope {
+        let worker = fork { capture_loop(dir.clone(), settings, fixture, fw, fh) }
+        while !s.quit && !scene.quit {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            let z = 0u64
+            while z < 32u64 {
+                into[z] = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+                z += 1u64
+            }
+            let still = sh.poll_inputs_with(16u64, mut into, mut scene, mut s, ui.OutlineText {}, draw_palette, on_ui_msg)
+            if !still {
+                if dbg { dbg_out("poll_inputs returned false") }
+                break
+            }
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            if autoquit_ms > 0u64 && now_ms >= start_ms + autoquit_ms { s.quit = true }
+
+            let dirty = false
+            // Global hotkeys and quit
+            let i = 0u64
+            while i < 32u64 {
+                let e = into[i]
+                if e.kind == 0u32 { break }
+                if e.kind == ui.engine.EV_HOTKEY {
+                    if dbg { dbg_out("hotkey id=${e.a}") }
+                    if e.a == HK_SEARCH {
+                        if s.visible { do_hide(mut s, mut sh) } else { let frc = do_show(mut s, mut scene, mut sh, rd, dbp, settings); if dbg { dbg_out("hotkey search, focus=${frc}") } }
+                        dirty = true
+                    } else if e.a == HK_PAUSE {
+                        toggle_pause(mut s)
+                        dirty = true
+                    } else if e.a == HK_QUIT {
+                        s.quit = true
+                    }
+                } else if e.kind == ui.engine.EV_QUIT {
+                    if dbg { dbg_out("host EV_QUIT") }
+                    s.quit = true
+                }
+                i += 1u64
+            }
+
+            // Tray icon events
+            let te = if tray != 0i32 { Br.br_tray_poll() } else { 0i32 }
+            if te != 0i32 && dbg { dbg_out("tray event=${te}") }
+            if (te & TRAY_SEARCH) != 0i32 {
+                if s.visible { do_hide(mut s, mut sh) } else { do_show(mut s, mut scene, mut sh, rd, dbp, settings) }
+                dirty = true
+            }
+            if (te & TRAY_TOGGLE_PAUSE) != 0i32 {
+                toggle_pause(mut s)
+                dirty = true
+            }
+            if (te & TRAY_QUIT) != 0i32 { if dbg { dbg_out("tray quit") }; s.quit = true }
+
+            // Pending actions raised by UI messages
+            if s.pending_toggle_pause { toggle_pause(mut s); dirty = true }
+            if s.pending_open_folder {
+                s.pending_open_folder = false
+                let _ = Br.br_open_path(zb(dir))
+            }
+            if s.pending_search {
+                s.pending_search = false
+                load_results(mut s, rd)
+                dirty = true
+            }
+            if s.pending_open_id != 0i64 {
+                let id = s.pending_open_id
+                s.pending_open_id = 0i64
+                if s.visible { do_hide(mut s, mut sh); dirty = true }
+                let _ = open_hit(s, id, dir)
+            }
+            if s.pending_hide {
+                do_hide(mut s, mut sh)
+                dirty = true
+            }
+            if s.pending_quit { if dbg { dbg_out("pending quit") }; s.quit = true }
+            if s.quit { break }
+
+            if s.visible && s.thumbs_dirty {
+                upload_thumbs(mut s, mut sh, rd)
+                dirty = true
+            }
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            if s.visible && now_ms >= last_stats_ms + 800u64 {
+                refresh_stats(mut s, rd, dbp)
+                dirty = true
+            }
+            if autoquit_ms > 0u64 && now_ms >= start_ms + autoquit_ms { s.quit = true }
+            if dirty { scene.invalidate() }
+            let k = scene.step_host_with(s, mut sh, draw_palette)
+            if !(k is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, k, true)
+            }
+        }
+        if dbg { dbg_out("loop end s.quit=${s.quit} scene.quit=${scene.quit}") }
+        Br.br_flag_set(FLAG_STOP, 1i64)
+        let ingested = std.tasks.Task.join_ok(worker)
+        if dbg { dbg_out("worker joined, ingested=${ingested}") }
+    }
+    if tray != 0i32 { Br.br_tray_exit() }
+    Db.close(rd)
+    sh.close()
+    0u8
+}
+
+// ---- Headless snapshot (docs / tests) -------------------------------------------
+
+fn demo_hits(now: i64) -> Vec<Hit> needs { bloodrewind.Br } {
+    let hits: Vec<Hit> = Vec.new<Hit>()
+    hits.push(Hit { id: 104i64, ts: now - 120i64, app: "chrome.exe".clone(), title: "Error 0x8007 - support thread".clone(), shot: "shots/20261229/demo1.jpg".clone(), chars: 812i64, snippet: "…the blue velvet 4821 error 0x8007 in module kernelbase.dll appears after the update…".clone(), when: local_time(now - 120i64, 2i32) })
+    hits.push(Hit { id: 103i64, ts: now - 540i64, app: "code.exe".clone(), title: "main.blood — BloodRewind".clone(), shot: "shots/20261229/demo2.jpg".clone(), chars: 294i64, snippet: "…git commit -m 'fix: remember the last thirty seconds' blue velvet test passed…".clone(), when: local_time(now - 540i64, 2i32) })
+    hits.push(Hit { id: 102i64, ts: now - 1380i64, app: "slack.exe".clone(), title: "#design".clone(), shot: "shots/20261229/demo3.jpg".clone(), chars: 421i64, snippet: "…Sarah: the blue velvet draft is ready for review at 14:30, conference room B…".clone(), when: local_time(now - 1380i64, 2i32) })
+    hits.push(Hit { id: 101i64, ts: now - 3200i64, app: "notepad.exe".clone(), title: "notes.txt".clone(), shot: "shots/20261229/demo4.jpg".clone(), chars: 188i64, snippet: "…invoice 4821 due 2027-01-15 · blue velvet launch checklist · press Enter to open…".clone(), when: local_time(now - 3200i64, 2i32) })
+    hits
+}
+
+pub fn cmd_snapshot(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bloodrewind.Br, bloodrewind.Sql, ui.WindowHost } {
+    let _ = Br.br_make_dirs(zb(dir))
+    let settings = Settings {}
+    let s = new_ui_state(settings, false)
+    s.visible = true
+    s.query = "blue velvet".clone()
+    s.field = ui.TextField { value: "blue velvet" }
+    s.hits = demo_hits(Br.br_now_unix())
+    s.selected = 1i64
+    s.frames = 1284i64
+    s.db_bytes = 184320000i64
+    s.interval_ms = 4000u64
+
+    let scene = ui.Scene.open_in<UiMsg>(1u64, 256u64, WIN_W, WIN_H)
+        let sh = ui.Window.open(WIN_W, WIN_H, "BloodRewind Snapshot", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        if !sh.is_open() { out_line("snapshot: headless window failed"); return 1u8 }
+
+        // Optional real thumbnail from a BGRA fixture (BLOODREWIND_SNAPSHOT_BGRA + _W/_H).
+        match std.sys.Env.var("BLOODREWIND_SNAPSHOT_BGRA") {
+            .Some(path) => {
+                let fw = match std.sys.Env.var("BLOODREWIND_SNAPSHOT_W") { .Some(v) => parse_u64(v) ?? 0u64, .None => 0u64 }
+                let fh = match std.sys.Env.var("BLOODREWIND_SNAPSHOT_H") { .Some(v) => parse_u64(v) ?? 0u64, .None => 0u64 }
+                if fw > 0u64 && fh > 0u64 && path.len() > 0u64 {
+                    match (try std.sys.Fs.read(path)) {
+                        .Ok(pixels) => {
+                            if pixels.len() == fw * fh * 4u64 {
+                                let tbuf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+                                let thn = Br.br_thumb_jpeg(pixels, fw.to_i32(), fh.to_i32(), fw.to_i32() * 4i32, 320i32, 55i32, mut tbuf, 65536i32)
+                                if thn > 0i32 {
+                                    let rgba: Vec<u8> = Vec.filled<u8>(1048576u64, 0u8)
+                                    let ow = 0i32
+                                    let oh = 0i32
+                                    let rc = Br.br_decode_jpeg_rgba(tbuf[0u64..thn.to_u64()], thn, mut rgba, 1048576i32, mut ow, mut oh)
+                                    if rc == 0i32 && ow > 0i32 && oh > 0i32 {
+                                        let bytes = ow.to_u64() * oh.to_u64() * 4u64
+                                        let id = sh.upload_image(rgba[0u64..bytes], ow.to_u64(), oh.to_u64())
+                                        let k = 0u64
+                                        while k < s.hits.len() {
+                                            s.thumb_ids.push(id)
+                                            k += 1u64
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+
+        let i = 0u64
+        while i < 3u64 {
+            scene.invalidate()
+            let k = scene.step_host_with(s, mut sh, draw_palette)
+            let _ = sh.present_offscreen(mut scene, k, true)
+            i += 1u64
+        }
+        let path = "${dir}\\palette.png"
+        let ok = sh.screenshot(path)
+        sh.close()
+        if ok {
+            out_line("snapshot written: ${path}")
+            0u8
+        } else {
+            out_line("snapshot failed")
+            1u8
+        }
+}
+
+
+

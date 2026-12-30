@@ -1,0 +1,243 @@
+namespace bloodrewind
+
+// Pure logic shared by the CLI, the capture worker and the UI.
+
+pub const APP_NAME: str = "BloodRewind"
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_LIMIT: u64 = 20u64
+
+@derive(Copy)
+pub struct Settings {
+    pub interval_ms: u64 = 4000u64
+    pub upscale: u64 = 2u64
+    pub jpeg_quality: u64 = 75u64
+    pub thumb_width: u64 = 320u64
+    pub thumb_quality: u64 = 55u64
+    pub retention_days: u64 = 7u64
+}
+
+pub struct Hit {
+    pub id: i64,
+    pub ts: i64,
+    pub app: str,
+    pub title: str,
+    pub shot: str,
+    pub chars: i64,
+    pub snippet: str,
+    pub when: str,
+}
+
+pub struct Stats {
+    pub frames: i64,
+    pub min_ts: i64,
+    pub max_ts: i64,
+    pub chars: i64,
+}
+
+// ---- ASCII helpers ------------------------------------------------------------
+
+fn fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn is_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+pub fn index_of(hay: [u8], needle: [u8]) -> i64 {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 { return 0i64 }
+    if m > n { return -1i64 }
+    let i = 0u64
+    while i + m <= n {
+        let ok = true
+        let j = 0u64
+        while j < m {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+// Case-insensitive ASCII substring test over UTF-8 bytes (enough for exe/title lists).
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    let h: [u8] = std.bytes.of_str(hay)
+    let n: [u8] = std.bytes.of_str(needle)
+    if n.len() == 0u64 { return true }
+    if n.len() > h.len() { return false }
+    let i = 0u64
+    while i + n.len() <= h.len() {
+        let ok = true
+        let j = 0u64
+        while j < n.len() {
+            if fold(h[i + j]) != fold(n[j]) { ok = false; break }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+// ---- FTS5 query builder -------------------------------------------------------
+
+// Turns arbitrary user text into a safe FTS5 MATCH expression:
+// every alphanumeric token is quoted (so operators/punctuation cannot break the query)
+// and the last token gets a prefix *, giving search-as-you-type behaviour.
+pub fn fts_query(raw: str) -> str {
+    let bytes: [u8] = std.bytes.of_str(raw)
+    let tokens: Vec<str> = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < bytes.len() && tokens.len() < 12u64 {
+        let b = bytes[i]
+        if is_token_byte(b) {
+            if cur.len() < 64u64 { cur.push_byte(b) }
+        } else if cur.len() > 0u64 {
+            tokens.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 && tokens.len() < 12u64 {
+        tokens.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    if tokens.len() == 0u64 { return "" }
+    let out = std.bytes.Bytes.new()
+    let k = 0u64
+    while k < tokens.len() {
+        if k > 0u64 { out.push_byte(32u8) }
+        out.push_byte(34u8)
+        out.push_str(tokens[k])
+        out.push_byte(34u8)
+        if k + 1u64 == tokens.len() { out.push_byte(42u8) }
+        k += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Remove the [[ ]] highlight markers produced by FTS5 snippet().
+pub fn strip_marks(s: str) -> str {
+    let bytes: [u8] = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 91u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] == 91u8 { i += 2u64; continue }
+        if b == 93u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] == 93u8 { i += 2u64; continue }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- exclusions ---------------------------------------------------------------
+
+const EXE_BLOCK: [str; 15] = [
+    "1password", "keepass", "bitwarden", "dashlane", "keeper", "proton pass", "enpass",
+    "lastpass", "nordpass", "roboform", "password", "authenticator", "bloodrewind",
+    "lockapp", "logonui"
+]
+
+const TITLE_BLOCK: [str; 14] = [
+    "private browsing", "incognito", "inprivate", "1password", "bitwarden", "keepass",
+    "proton pass", "password manager", "online banking", "bank account", "sign in to your bank",
+    "bloodrewind", "lock screen", "windows default lock"
+]
+
+// True when the foreground app/title should never be captured (password managers, private
+// windows, banking, or BloodRewind itself).
+pub fn is_excluded(exe: str, title: str) -> bool {
+    if exe.len() == 0u64 { return true }
+    for pat in EXE_BLOCK {
+        if contains_ci(exe, pat) { return true }
+    }
+    for pat in TITLE_BLOCK {
+        if contains_ci(title, pat) { return true }
+    }
+    false
+}
+
+// ---- formatting / parsing -----------------------------------------------------
+
+pub fn human_bytes(n: i64) -> str {
+    if n <= 0i64 { return "0 B" }
+    let v = n.to_u64()
+    if v < 1024u64 { return "${v} B" }
+    if v < 1048576u64 { return "${v / 1024u64}.${(v * 10u64 / 1024u64) % 10u64} KB" }
+    if v < 1073741824u64 { return "${v / 1048576u64}.${(v * 10u64 / 1048576u64) % 10u64} MB" }
+    "${v / 1073741824u64}.${(v * 10u64 / 1073741824u64) % 10u64} GB"
+}
+
+pub fn parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    let bytes: [u8] = std.bytes.of_str(t)
+    let v: u64 = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(v)
+}
+
+pub fn parse_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    let bytes: [u8] = std.bytes.of_str(t)
+    let neg = bytes[0] == 45u8
+    if neg && bytes.len() == 1u64 { return .None }
+    let v: i64 = 0i64
+    let i = if neg { 1u64 } else { 0u64 }
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { .Some(-v) } else { .Some(v) }
+}
+
+// Relative screenshot path: shots/<YYYYMMDD>/shot_<unix>_<seq>.jpg
+pub fn shot_rel(day: str, ts: i64, seq: u64) -> str {
+    "shots/${day}/shot_${ts}_${seq}.jpg"
+}
+
+// Trim a string to at most max_bytes UTF-8 bytes without splitting a code point, adding "…".
+pub fn clip_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let b = s.floor_char_boundary(max_bytes)
+    let out = s[0u64..b].clone()
+    out.push("…")
+    out
+}
+
+// ---- paths (LOCALAPPDATA\BloodRewind) -----------------------------------------
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    // BLOODREWIND_DATA overrides the default location (portable use / tests).
+    match std.sys.Env.var("BLOODREWIND_DATA") {
+        .Some(v) => if v.len() > 0u64 { v } else { default_data_dir() }
+        .None => default_data_dir()
+    }
+}
+
+fn default_data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(v) => "${v}\\BloodRewind"
+        .None => "C:\\BloodRewind"
+    }
+}
+
+pub fn db_path_in(dir: str) -> str { "${dir}\\rewind.db" }
+pub fn settings_path_in(dir: str) -> str { "${dir}\\settings.json" }
+pub fn shot_abs(dir: str, rel: str) -> str { "${dir}\\${rel}" }
+
+

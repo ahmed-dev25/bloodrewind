@@ -1,0 +1,285 @@
+namespace bloodrewind
+
+// BloodRewind: local, private, searchable screen memory for Windows, written in Blood.
+// Entry point: CLI commands + GUI launch.
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    out("${s}\n")
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    out_line("BloodRewind ${VERSION} - offline searchable screen memory (no cloud, no AI, no network)")
+    out_line("")
+    out_line("Usage: bloodrewind [command]")
+    out_line("  (no args)            launch the background recorder + palette (Ctrl+Shift+Space)")
+    out_line("  --search <query>     search remembered screens from the terminal (also -s)")
+    out_line("  --limit <N>          max results for --search (default 20)")
+    out_line("  --stats              database stats")
+    out_line("  --prune [--days N]   delete frames older than N days (default: settings.json)")
+    out_line("  --wipe --yes         delete every frame and screenshot")
+    out_line("  --capture-once       run one capture -> OCR -> store cycle and exit")
+    out_line("  --ocr-image <png>    OCR a PNG and print recognized text (debug)")
+    out_line("  --snapshot <dir>     render the palette to PNG headlessly (docs/tests)")
+    out_line("  --selftest           storage/search/prune self-check in a temp database")
+    out_line("  --version            print the version")
+    out_line("  --help               this help")
+    out_line("")
+    out_line("Hotkeys (GUI): Ctrl+Shift+Space search, Ctrl+Shift+P pause/resume, Ctrl+Shift+Q quit")
+    out_line("Data: %LOCALAPPDATA%\\BloodRewind (set BLOODREWIND_DATA to override)")
+}
+
+fn print_hit(h: Hit) needs { std.sys.Stdio, bloodrewind.Br } {
+    let when = local_time(h.ts, 2)
+    let app = if h.app.len() > 0u64 { h.app } else { "?" }
+    out_line("${when}  ${app}  ${h.title}")
+    if h.snippet.len() > 0u64 { out_line("    ${h.snippet}") }
+    out_line("    ${h.shot}")
+}
+
+fn cmd_search(dbp: str, query: str, limit: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, bloodrewind.Sql, bloodrewind.Br } {
+    match Db.open(dbp, false) {
+        .None => { out_line("No database yet at ${dbp}. Run bloodrewind first."); 1u8 }
+        .Some(db) => {
+            let hits = search(db, query, limit)
+            Db.close(db)
+            let i = 0u64
+            while i < hits.len() {
+                print_hit(hits[i])
+                out_line("")
+                i += 1u64
+            }
+            out_line("${hits.len()} result(s) for \"${query}\"")
+            if hits.len() == 0u64 { 1u8 } else { 0u8 }
+        }
+    }
+}
+
+fn cmd_stats(dbp: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, bloodrewind.Sql, bloodrewind.Br } {
+    match Db.open(dbp, false) {
+        .None => { out_line("No database yet at ${dbp}."); 1u8 }
+        .Some(db) => {
+            let st = stats(db)
+            Db.close(db)
+            let size = Br.br_file_size(zb(dbp))
+            let ingested = Br.br_stat_get(STAT_INGESTED)
+            out_line("frames:      ${st.frames}")
+            out_line("range:       ${local_time(st.min_ts, 0)}  ..  ${local_time(st.max_ts, 0)}")
+            out_line("ocr chars:   ${st.chars}")
+            out_line("database:    ${human_bytes(size)}  (${dbp})")
+            out_line("ingested:    ${ingested} this session")
+            0u8
+        }
+    }
+}
+
+fn cmd_prune(dbp: str, dir: str, days_arg: i64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bloodrewind.Sql, bloodrewind.Br } {
+    let s = load_settings(settings_path_in(dir))
+    let days: i64 = if days_arg > 0i64 { days_arg } else { s.retention_days.to_i64() }
+    let now = Br.br_now_unix()
+    let cutoff = now - days * 86400i64
+    match Db.open(dbp, true) {
+        .None => { out_line("Cannot open ${dbp} for writing."); 1u8 }
+        .Some(db) => {
+            let (shots, removed) = prune(db, cutoff)
+            let _ = init_schema(db)
+            Db.close(db)
+            let i = 0u64
+            while i < shots.len() {
+                let _ = Br.br_delete_file(zb(shot_abs(dir, shots[i])))
+                i += 1u64
+            }
+            out_line("pruned ${removed} frame(s) older than ${days} day(s), removed ${shots.len()} screenshot file(s)")
+            0u8
+        }
+    }
+}
+
+fn cmd_wipe(dbp: str, dir: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, bloodrewind.Sql, bloodrewind.Br } {
+    match Db.open(dbp, true) {
+        .None => { out_line("Cannot open ${dbp} for writing."); 1u8 }
+        .Some(db) => {
+            let (shots, removed) = wipe_all(db)
+            Db.close(db)
+            let i = 0u64
+            while i < shots.len() {
+                let _ = Br.br_delete_file(zb(shot_abs(dir, shots[i])))
+                i += 1u64
+            }
+            let _ = Br.br_delete_file(zb(dbp))
+            let _ = Br.br_delete_file(zb("${dbp}-wal"))
+            let _ = Br.br_delete_file(zb("${dbp}-shm"))
+            out_line("wiped ${removed} frame(s) and ${shots.len()} screenshot file(s)")
+            0u8
+        }
+    }
+}
+
+fn cmd_ocr_image(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodrewind.Br } {
+    let t0 = std.perf.now_ns()
+    let text = ocr_file(path)
+    let t1 = std.perf.now_ns()
+    if text.len() == 0u64 {
+        let err = last_error()
+        out_line("OCR failed or empty (${(t1 - t0) / 1000000u64} ms) ${err}")
+        return 1u8
+    }
+    out_line("OCR ${(t1 - t0) / 1000000u64} ms, ${text.len()} bytes")
+    out_line(text)
+    0u8
+}
+
+fn cmd_selftest() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bloodrewind.Br, bloodrewind.Sql } {
+    let tmp = match std.sys.Env.var("TEMP") {
+        .Some(v) => v
+        .None => "C:\\Windows\\Temp"
+    }
+    let t = Br.br_now_unix()
+    let path = "${tmp}\\bloodrewind_selftest_${t}.db"
+    let _ = Br.br_delete_file(zb(path))
+    let _ = Br.br_delete_file(zb("${path}-wal"))
+    let _ = Br.br_delete_file(zb("${path}-shm"))
+    let mut_ok = true
+
+    let w = Db.open(path, true)
+    if w is .None {
+        return 1u8
+    }
+    let wdb = w ?? Db { h: 0u64 }
+    if !init_schema(wdb) { mut_ok = false }
+    let id1 = insert_frame(wdb, 1000i64, "chrome.exe", "Velvet notes", "shots/day1/a.jpg", [], "blue velvet 4821 error 0x8007 in module kernelbase dll")
+    let _ = insert_frame(wdb, 2000i64, "code.exe", "invoice.txt", "shots/day1/b.jpg", [], "invoice 4821 due 2027-01-15 amount four thousand")
+    let _ = insert_frame(wdb, 3000i64, "slack.exe", "Sarah", "shots/day1/c.jpg", [], "meeting with sarah at 14:30 conference room b")
+    Db.close(wdb)
+    if id1 <= 0i64 { mut_ok = false }
+
+    let r = Db.open(path, false)
+    if r is .None {
+        return 1u8
+    }
+    let rdb = r ?? Db { h: 0u64 }
+    let hits = search(rdb, "velvet", 10u64)
+    if hits.len() != 1u64 { mut_ok = false }
+    if hits.len() == 1u64 {
+        if !contains_ci(hits[0].snippet, "velvet") { mut_ok = false }
+        if hits[0].app != "chrome.exe" { mut_ok = false }
+    }
+    if search(rdb, "4821", 10u64).len() != 2u64 { mut_ok = false }
+    if search(rdb, "blue vel", 10u64).len() != 1u64 { mut_ok = false }
+    if search(rdb, "blue velvet", 10u64).len() != 1u64 { mut_ok = false }
+    if search(rdb, "zzznomatch", 10u64).len() != 0u64 { mut_ok = false }
+    if stats(rdb).frames != 3i64 { mut_ok = false }
+    Db.close(rdb)
+
+    let w2 = Db.open(path, true)
+    if w2 is .None { mut_ok = false }
+    if w2 is .Some(wdb2) {
+        let (shots, removed) = prune(wdb2, 2500i64)
+        if removed != 2i64 { mut_ok = false }
+        if shots.len() != 2u64 { mut_ok = false }
+        Db.close(wdb2)
+    }
+    let _ = Br.br_delete_file(zb(path))
+    let _ = Br.br_delete_file(zb("${path}-wal"))
+    let _ = Br.br_delete_file(zb("${path}-shm"))
+
+    if mut_ok {
+        out_line("selftest ok")
+        0u8
+    } else {
+        out_line("selftest FAILED")
+        1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bloodrewind.Br, bloodrewind.Sql, ui.WindowHost, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.len() == 0u64 {
+            return run_gui_cli()
+        }
+        let cmd = a[0u64].clone()
+        if cmd == "--help" || cmd == "-h" {
+            print_help()
+            return 0u8
+        }
+        if cmd == "--version" || cmd == "-V" {
+            out_line("BloodRewind ${VERSION}")
+            return 0u8
+        }
+        let dir = data_dir()
+        let dbp = db_path_in(dir)
+        if cmd == "--ocr-image" {
+            if a.len() < 2u64 { out_line("usage: bloodrewind --ocr-image <file.png>"); return 2u8 }
+            return cmd_ocr_image(a[1u64])
+        }
+        if cmd == "--selftest" {
+            return cmd_selftest()
+        }
+        if cmd == "--stats" {
+            return cmd_stats(dbp)
+        }
+        if cmd == "--search" || cmd == "-s" {
+            if a.len() < 2u64 { out_line("usage: bloodrewind --search <query>"); return 2u8 }
+            let limit: u64 = DEFAULT_LIMIT
+            let i = 2u64
+            let query = a[1u64].clone()
+            while i < a.len() {
+                if a[i] == "--limit" || a[i] == "-n" {
+                    if i + 1u64 < a.len() {
+                        if parse_u64(a[i + 1u64]) is .Some(v) { if v > 0u64 { limit = if v > 200u64 { 200u64 } else { v } } }
+                        i += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            return cmd_search(dbp, query, limit)
+        }
+        if cmd == "--prune" {
+            let days: i64 = 0i64
+            let i = 1u64
+            while i < a.len() {
+                if a[i] == "--days" && i + 1u64 < a.len() {
+                    if parse_i64(a[i + 1u64]) is .Some(v) { days = v }
+                    i += 1u64
+                }
+                i += 1u64
+            }
+            return cmd_prune(dbp, dir, days)
+        }
+        if cmd == "--wipe" {
+            let yes = false
+            let i = 1u64
+            while i < a.len() {
+                if a[i] == "--yes" || a[i] == "-y" { yes = true }
+                i += 1u64
+            }
+            if !yes {
+                out_line("Refusing to wipe without --yes")
+                return 2u8
+            }
+            return cmd_wipe(dbp, dir)
+        }
+        if cmd == "--capture-once" {
+            return cmd_capture_once(dbp, dir)
+        }
+        if cmd == "--snapshot" {
+            if a.len() < 2u64 { out_line("usage: bloodrewind --snapshot <dir>"); return 2u8 }
+            return cmd_snapshot(a[1u64])
+        }
+        if cmd == "--gui" {
+            return run_gui_cli()
+        }
+        out_line("Unknown command: ${cmd} (try --help)")
+        2u8
+    }
+}
+
+
+
+
+
+

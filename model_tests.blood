@@ -1,0 +1,97 @@
+namespace bloodrewind
+
+// Pure logic tests for model.blood (no OS services needed).
+
+test "fts_query quotes tokens and prefixes the last one" {
+    assert fts_query("blue velvet") == "\"blue\" \"velvet\"*"
+    assert fts_query("  invoice #A-10428 ") == "\"invoice\" \"A\" \"10428\"*"
+    assert fts_query("error 0x8007") == "\"error\" \"0x8007\"*"
+    assert fts_query("AND OR NOT") == "\"AND\" \"OR\" \"NOT\"*"
+    assert fts_query("") == ""
+    assert fts_query("   ***   ") == ""
+}
+
+test "strip_marks removes FTS highlight markers" {
+    assert strip_marks("hello [[velvet]] world") == "hello velvet world"
+    assert strip_marks("[[a]] [[b]]") == "a b"
+    assert strip_marks("no marks [x] here") == "no marks [x] here"
+    assert strip_marks("") == ""
+}
+
+test "is_excluded catches password managers, private windows and self" {
+    assert is_excluded("1Password.exe", "Vault")
+    assert is_excluded("KeePassXC.exe", "")
+    assert is_excluded("chrome.exe", "New Incognito window")
+    assert is_excluded("msedge.exe", "InPrivate")
+    assert is_excluded("chrome.exe", "My Bank - Online Banking")
+    assert is_excluded("notepad.exe", "bloodrewind notes")
+    assert !is_excluded("chrome.exe", "GitHub - anomalyco/blood")
+    assert !is_excluded("Code.exe", "main.blood - Visual Studio Code")
+    assert is_excluded("LockApp.exe", "Windows Default Lock Screen")
+    assert is_excluded("LogonUI.exe", "")
+    assert is_excluded("", "")
+}
+
+test "human_bytes formats sizes" {
+    assert human_bytes(0) == "0 B"
+    assert human_bytes(-5) == "0 B"
+    assert human_bytes(512) == "512 B"
+    assert human_bytes(1536) == "1.5 KB"
+    assert human_bytes(2097152) == "2.0 MB"
+    assert human_bytes(1610612736) == "1.5 GB"
+}
+
+test "parse_u64 and parse_i64" {
+    assert parse_u64("20") == .Some(20u64)
+    assert parse_u64("  4096 ") == .Some(4096u64)
+    assert parse_u64("") == .None
+    assert parse_u64("-1") == .None
+    assert parse_u64("12x") == .None
+    assert parse_i64("-7") == .Some(-7i64)
+    assert parse_i64("0") == .Some(0i64)
+    assert parse_i64("x") == .None
+}
+
+test "shot_rel builds relative paths" {
+    assert shot_rel("20261229", 1798546000i64, 3u64) == "shots/20261229/shot_1798546000_3.jpg"
+}
+
+test "contains_ci matches case-insensitively" {
+    assert contains_ci("Hello World", "hello")
+    assert contains_ci("Chrome.EXE", "chrome.exe")
+    assert !contains_ci("chrome", "firefox")
+    assert contains_ci("abc", "")
+}
+
+test "default settings json round-trips through load_settings" {
+    provide { std.sys.Host } {
+    let tmp = match std.sys.Env.var("TEMP") {
+        .Some(v) => v
+        .None => "C:\\Windows\\Temp"
+    }
+    let path = "${tmp}\\bloodrewind_settings_test.json"
+    std.sys.write_text(path, default_settings_json())?
+    let s = load_settings(path)
+    assert s.interval_ms == 4000u64
+    assert s.upscale == 2u64
+    assert s.jpeg_quality == 75u64
+    assert s.thumb_width == 320u64
+    assert s.thumb_quality == 55u64
+    assert s.retention_days == 7u64
+
+    let custom = "{\n  \"interval_ms\": 900,\n  \"upscale\": 9,\n  \"jpeg_quality\": 60,\n  \"thumb_width\": 9999,\n  \"thumb_quality\": 50,\n  \"retention_days\": 3\n}\n"
+    std.sys.write_text(path, custom)?
+    let c = load_settings(path)
+    assert c.interval_ms == 1500u64
+    assert c.upscale == 2u64
+    assert c.jpeg_quality == 60u64
+    assert c.thumb_width == 480u64
+    assert c.retention_days == 3u64
+    }
+}
+
+
+
+
+
+

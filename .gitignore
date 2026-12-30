@@ -1,0 +1,58 @@
+# Build outputs, compiler cache and packaged artifacts
+.blood/
+.devdata/
+bloodrewind.exe
+dist/
+*.pdb
+*.ilk
+*.obj
+*.exp
+*.lib
+
+# Local runtime state (settings/DB/screenshots live in %LOCALAPPDATA%\BloodRewind, never here)
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tmp
+*.tmp.*
+
+# Generated test media: raw BGRA fixtures are rebuilt by scripts\make_fixtures.ps1
+fixtures/*.bgra
+
+# Media allow-list (images are local-only except the docs preview, poster and fixtures)
+*.jpg
+*.png
+!fixtures/*.png
+!docs/preview/*.png
+!video/poster.png
+
+# Launch video: local work artifacts (take, slides, decoded previews, test DB)
+video/work/
+
+# Internal working docs stay local (not published)
+/AGENTS.md
+/IMPLEMENTATION_PLAN.md
+/progress.md
+/PROGRESS.md
+/docs/progress.md
+/docs/DESIGN.md
+/docs/PLAN.md
+/docs/RELEASE.md
+/design/
+
+# Toolchains, caches and virtualenvs
+.tools/
+.blood-cache/
+package.lock.local
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors / OS scratch
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

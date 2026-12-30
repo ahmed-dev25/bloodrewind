@@ -1,0 +1,126 @@
+namespace bloodrewind
+
+// Storage tests use the real winsqlite3.dll on a throwaway database under %TEMP%.
+
+fn test_db_path(tag: str) -> str needs { std.sys.Env } {
+    let tmp = match std.sys.Env.var("TEMP") {
+        .Some(v) => v
+        .None => "C:\\Windows\\Temp"
+    }
+    let t = std.perf.now_ns()
+    "${tmp}\\bloodrewind_test_${tag}_${t}.db"
+}
+
+fn remove_db(path: str) needs { bloodrewind.Br } {
+    let _ = Br.br_delete_file(zb(path))
+    let _ = Br.br_delete_file(zb("${path}-wal"))
+    let _ = Br.br_delete_file(zb("${path}-shm"))
+}
+
+test "store: insert, fts search, thumbs, recent, stats, prune, wipe" {
+    provide { std.sys.Host, bloodrewind.Sql, bloodrewind.Br } {
+        let path = test_db_path("a")
+        remove_db(path)
+        let wr = Db.open(path, true)
+        assert wr is .Some
+        let wdb = wr ?? Db { h: 0u64 }
+        assert init_schema(wdb)
+
+        let thumb: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8]
+        let id1 = insert_frame(wdb, 1000i64, "chrome.exe", "Velvet notes", "shots/20261229/a.jpg", thumb, "Blue velvet 4821 error 0x8007 in kernelbase.dll")
+        assert id1 > 0i64
+        let id2 = insert_frame(wdb, 2000i64, "code.exe", "invoice.txt", "shots/20261229/b.jpg", [], "invoice 4821 due 2027-01-15 amount four thousand")
+        assert id2 > id1
+        let id3 = insert_frame(wdb, 3000i64, "slack.exe", "Sarah", "shots/20261229/c.jpg", [], "meeting with Sarah at 14:30 in conference room B")
+        assert id3 > id2
+
+        // Bad input is tolerated.
+        assert insert_frame(wdb, 4000i64, "x.exe", "t", "shots/x.jpg", [], "") > 0i64
+        Db.close(wdb)
+
+        let rd = Db.open(path, false)
+        assert rd is .Some
+        let rdb = rd ?? Db { h: 0u64 }
+
+        let velvet = search(rdb, "velvet", 10u64)
+        assert velvet.len() == 1u64
+        assert velvet[0].id == id1
+        assert velvet[0].app == "chrome.exe"
+        assert velvet[0].snippet.contains("velvet")
+        assert !velvet[0].snippet.contains("[[")
+
+        assert search(rdb, "blue", 10u64).len() == 1u64
+        assert search(rdb, "blue vel", 10u64).len() == 1u64
+        assert search(rdb, "blue velvet", 10u64).len() == 1u64
+        assert search(rdb, "\"blue velvet\"", 10u64).len() == 1u64
+        assert search(rdb, "4821", 10u64).len() == 2u64
+        assert search(rdb, "0x8007", 10u64).len() == 1u64
+        assert search(rdb, "sarah meeting", 10u64).len() == 1u64
+        assert search(rdb, "zzznomatch", 10u64).len() == 0u64
+        assert search(rdb, "!!!", 10u64).len() == 4u64 // empty query -> recent 4 rows
+
+        let rec = recent(rdb, 2u64)
+        assert rec.len() == 2u64
+        assert rec[0].id == id3 + 1i64
+
+        let th = get_thumb(rdb, id1)
+        assert th.len() == 5u64
+        assert th[0] == 1u8 && th[4] == 5u8
+        assert get_thumb(rdb, id2).len() == 0u64
+
+        let st = stats(rdb)
+        assert st.frames == 4i64
+        assert st.min_ts == 1000i64
+        assert st.max_ts == 4000i64
+        assert st.chars > 80i64
+        Db.close(rdb)
+
+        let wr2 = Db.open(path, true)
+        assert wr2 is .Some
+        let wdb2 = wr2 ?? Db { h: 0u64 }
+        let (shots, removed) = prune(wdb2, 2500i64)
+        assert removed == 2i64
+        assert shots.len() == 2u64
+        let (wshots, wremoved) = wipe_all(wdb2)
+        assert wremoved == 2i64
+        assert wshots.len() == 2u64
+        let empty = stats(wdb2)
+        assert empty.frames == 0i64
+        Db.close(wdb2)
+
+        let rd2 = Db.open(path, false)
+        assert rd2 is .Some
+        let rdb2 = rd2 ?? Db { h: 0u64 }
+        assert search(rdb2, "velvet", 10u64).len() == 0u64
+        Db.close(rdb2)
+
+        remove_db(path)
+    }
+}
+
+test "store: reader sees committed rows while writer stays open (WAL)" {
+    provide { std.sys.Host, bloodrewind.Sql, bloodrewind.Br } {
+        let path = test_db_path("b")
+        remove_db(path)
+        let wr = Db.open(path, true)
+        assert wr is .Some
+        let wdb = wr ?? Db { h: 0u64 }
+        assert init_schema(wdb)
+        let id = insert_frame(wdb, 5000i64, "chrome.exe", "t", "shots/t.jpg", [], "wal visibility test token")
+        assert id > 0i64
+
+        let rd = Db.open(path, false)
+        assert rd is .Some
+        let rdb = rd ?? Db { h: 0u64 }
+        assert search(rdb, "visibility", 10u64).len() == 1u64
+        // Writer inserts another row while the reader connection stays open.
+        let id2 = insert_frame(wdb, 5001i64, "chrome.exe", "t2", "shots/t2.jpg", [], "second postgresql style insert")
+        assert id2 > id
+        assert search(rdb, "second", 10u64).len() == 1u64
+        Db.close(rdb)
+        Db.close(wdb)
+        remove_db(path)
+    }
+}
+
+
